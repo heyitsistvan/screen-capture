@@ -3,6 +3,7 @@
 
 pub mod capture;
 pub mod clipboard;
+mod dupl;
 pub mod mp4;
 pub mod ocr;
 pub mod overlay;

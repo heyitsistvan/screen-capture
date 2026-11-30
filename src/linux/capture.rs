@@ -173,6 +173,12 @@ impl Grabber {
         Some(Grabber { x: X11::connect()?, w, h })
     }
 
+    /// How frames are captured (debug self-test).
+    #[cfg(debug_assertions)]
+    pub fn backend(&self) -> &'static str {
+        "X11"
+    }
+
     /// Pixels as little-endian BGRA words (alpha 255).
     pub fn grab(&mut self, x: i32, y: i32, cursor: bool) -> Vec<u32> {
         let r = Rect::xywh(x, y, self.w, self.h);

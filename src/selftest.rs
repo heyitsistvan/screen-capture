@@ -293,20 +293,30 @@ pub fn run(dir: &Path, photos: Option<&Path>) -> i32 {
                 frames.push((g.grab(region.l, region.t, true), t));
                 thread::sleep(Duration::from_millis(66));
             }
-            Some((frames, start.elapsed().as_millis() as u64))
+            Some((frames, start.elapsed().as_millis() as u64, g.backend()))
         })
         .join()
         .ok()
         .flatten();
         match frames {
-            Some((frames, end)) => {
+            Some((frames, end, backend)) => {
                 let n = frames.len();
                 screen = Some((region, frames, end));
-                Ok(format!("{n} frames of {}x{}", region.w(), region.h()))
+                Ok(format!("{n} frames of {}x{} via {backend}", region.w(), region.h()))
             }
             None => Err("couldn't grab the screen".into()),
         }
     });
+    #[cfg(windows)]
+    if let Some((region, ..)) = &screen {
+        // Also off the screen's corner, where a wrong offset would show.
+        let vs = crate::win::capture::virtual_screen();
+        let (dx, dy) = ((vs.r - region.r).clamp(0, 101), (vs.b - region.b).clamp(0, 57));
+        for r in [*region, region.offset(dx, dy)] {
+            let result = thread::spawn(move || duplication_matches_gdi(r)).join();
+            check(&format!("duplication matches GDI at {},{}", r.l, r.t), result.unwrap_or_else(|_| Err("panicked".into())));
+        }
+    }
     if let Some((region, frames, end)) = &screen {
         for format in Format::ALL {
             let ext = format.extension();
@@ -422,6 +432,56 @@ pub fn run(dir: &Path, photos: Option<&Path>) -> i32 {
         0
     } else {
         1
+    }
+}
+
+/// A recording frame from Desktop Duplication should match a GDI capture of
+/// the same area; a shifted or mis-strided copy would differ almost everywhere.
+#[cfg(windows)]
+fn duplication_matches_gdi(region: Rect) -> Result<String, String> {
+    const DUP: &str = "Desktop Duplication";
+    // Share of pixels that differ from a GDI capture taken right after.
+    let differ = |dup: &[u32]| -> Result<f64, String> {
+        let gdi = crate::win::capture::capture(region).ok_or("GDI capture failed")?;
+        let n = dup
+            .iter()
+            .zip(gdi.chunks_exact(4))
+            .filter(|(d, s)| d.to_le_bytes()[..3].iter().zip(s.iter()).any(|(a, b)| a.abs_diff(*b) > 2))
+            .count();
+        Ok(n as f64 / dup.len().max(1) as f64)
+    };
+    let mut g = Grabber::new(region.w(), region.h()).ok_or("couldn't set up the grabber")?;
+    // The first frame of every recording comes from a fresh duplicator.
+    let px = g.grab(region.l, region.t, false);
+    if g.backend() != DUP {
+        return Ok("skipped: Desktop Duplication isn't available, recordings use GDI".into());
+    }
+    let first = differ(&px)?;
+    // The screen may change between the two captures (a clock, a caret), so
+    // keep the best of a few tries.
+    let mut later = 1.0f64;
+    for _ in 0..3 {
+        let px = g.grab(region.l, region.t, false);
+        if g.backend() != DUP {
+            return Err("Desktop Duplication stopped working".into());
+        }
+        later = later.min(differ(&px)?);
+        if later < 0.01 {
+            break;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    let msg = format!(
+        "{:.2}% of {}x{} pixels differ in the first frame, {:.2}% later",
+        first * 100.0,
+        region.w(),
+        region.h(),
+        later * 100.0
+    );
+    if first < 0.01 && later < 0.01 {
+        Ok(msg)
+    } else {
+        Err(msg)
     }
 }
 

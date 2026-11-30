@@ -238,7 +238,7 @@ Linux debug builds also have `--dump-screen <file.png>` (save the X screen), `--
 | `pin.rs` | A pinned capture's zoom, opacity, labels and drawing; each platform's window feeds it input |
 | `history.rs` | The last 10 captures, compressed in memory, for the tray menu |
 | `text.rs`, `ui.rs`, `icon.rs` | Font rendering, UI drawing and icons, app icon |
-| `win/` | Windows: tray, PrtSc keyboard hook, overlay and pin windows, GDI capture, clipboard, WinRT OCR, recording, Media Foundation MP4 writer |
+| `win/` | Windows: tray, PrtSc keyboard hook, overlay and pin windows, GDI and Desktop Duplication capture, clipboard, WinRT OCR, recording, Media Foundation MP4 writer |
 | `linux/` | Linux: tray (StatusNotifierItem), X11 key grab and capture, portals, pin windows, PipeWire recording, OpenH264 MP4 writer, Tesseract OCR, dialogs |
 
 ## About

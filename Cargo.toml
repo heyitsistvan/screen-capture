@@ -18,8 +18,9 @@ png = "0.17"
 rayon = "1.10"
 tiny-skia = { version = "0.11", default-features = false, features = ["std", "simd"] }
 
-# WinRT projections for the OCR engine built into Windows, and the Media
-# Foundation interfaces for MP4 recording.
+# WinRT projections for the OCR engine built into Windows, the Media
+# Foundation interfaces for MP4 recording, and Direct3D 11 / DXGI for
+# capturing recordings through Desktop Duplication.
 [target.'cfg(windows)'.dependencies.windows]
 version = "0.58"
 features = [
@@ -29,6 +30,12 @@ features = [
     "Graphics_Imaging",
     "Media_Ocr",
     "Storage_Streams",
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Gdi",
     "Win32_Media_MediaFoundation",
     "Win32_System_WinRT",
 ]
