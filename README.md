@@ -5,7 +5,9 @@ select an area, draw on it, copy it. Press **Ctrl+PrtSc** to keep the capture fl
 to compare it with what changes. Press **Shift+PrtSc** to record the area as an animated GIF or an
 MP4 video.
 
-A single executable (about 1 MB on Windows) that lives in the notification area / system tray.
+A single executable (about 1.3 MB on Windows) that lives in the notification area / system tray.
+
+![The capture overlay: a selected area with an arrow, a circle, a box, numbered steps and pixelated emails, with the toolbars beside it](docs/editor.png)
 
 ## Build
 
@@ -90,7 +92,19 @@ On Windows, Alt/Win+PrtSc are left alone, so the Windows built-ins keep working.
   **Ctrl+P** or the pin button copies it and pins it on screen. **Ctrl+S** saves a PNG. **Ctrl+Z / Ctrl+Y** undo/redo. **G** (or the GIF / MP4 button) records the selection; **Tab** switches between GIF and MP4.
   **Esc** closes. **Right-click** steps back (cancels tool, then selection, then closes).
 
+Pixelate next to plain pixelation. In the self-test (see [Development](#development)), a
+Depix-style attack reads plain pixelated passwords back 15 out of 15 times, and 0 out of 15 with
+this pixelate:
+
+<table>
+<tr><td>Original</td><td><img src="docs/pixelate-original.png" width="330" alt="The text: password: maple-river-73"></td></tr>
+<tr><td>Plain pixelation</td><td><img src="docs/pixelate-plain.png" width="330" alt="The same text, plainly pixelated"></td></tr>
+<tr><td>Screen Capture</td><td><img src="docs/pixelate-safe.png" width="330" alt="The same text, with the words replaced by fake ones and then pixelated"></td></tr>
+</table>
+
 ### Pinned captures
+
+![A code editor with two pinned captures floating over it: a chart at 75% zoom with the pin toolbar, and a small card at 60% opacity](docs/pin.png)
 
 **Ctrl+PrtSc** skips the editor: select an area (or click a window) and it's pinned and copied at
 once; draw on it later with the pin's edit button if you need to. The editor's pin button pins
@@ -117,6 +131,8 @@ thumbnails; click one to pin it again. The history is kept in memory only: it's 
 exits, and "Clear history" empties it right away.
 
 ### Recordings (GIF or MP4)
+
+![A task board being recorded: a red frame around two columns and the recording bar below it showing REC 00:07, 108 frames and a Stop button](docs/recording.png)
 
 Recordings are saved as an animated **GIF** or an **MP4** video. Choose in the tray menu
 (**Recording format**), or press **Tab** in the editor or while selecting the area after
