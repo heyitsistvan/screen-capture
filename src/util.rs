@@ -41,6 +41,55 @@ pub fn encode_png(w: i32, h: i32, bgra: &[u8]) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
+/// The image as a `data:image/png;base64,…` URL, to paste into HTML, CSS,
+/// Markdown or JSON.
+pub fn png_data_url(w: i32, h: i32, bgra: &[u8]) -> Result<String, String> {
+    let png = encode_png(w, h, bgra)?;
+    let mut url = String::with_capacity(22 + png.len().div_ceil(3) * 4);
+    url.push_str("data:image/png;base64,");
+    base64_into(&png, &mut url);
+    Ok(url)
+}
+
+/// Standard base64 (RFC 4648, with `=` padding), appended to `out`.
+fn base64_into(data: &[u8], out: &mut String) {
+    const ABC: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    for chunk in data.chunks(3) {
+        let byte = |i: usize| chunk.get(i).copied().unwrap_or(0) as u32;
+        let n = (byte(0) << 16) | (byte(1) << 8) | byte(2);
+        // 1, 2 or 3 bytes make 2, 3 or 4 characters; `=` pads to 4.
+        for i in 0..4 {
+            out.push(if i <= chunk.len() { ABC[((n >> (18 - 6 * i)) & 63) as usize] as char } else { '=' });
+        }
+    }
+}
+
+/// Base64 and data URLs (debug self-test).
+#[cfg(debug_assertions)]
+pub fn base64_selftest() -> Result<String, String> {
+    // RFC 4648 test vectors.
+    let vectors = [("", ""), ("f", "Zg=="), ("fo", "Zm8="), ("foo", "Zm9v"), ("foob", "Zm9vYg=="), ("fooba", "Zm9vYmE="), ("foobar", "Zm9vYmFy")];
+    for (input, want) in vectors {
+        let mut got = String::new();
+        base64_into(input.as_bytes(), &mut got);
+        if got != want {
+            return Err(format!("base64({input:?}) = {got:?}, expected {want:?}"));
+        }
+    }
+    let mut all = String::new();
+    base64_into(&[0xFB, 0xFF, 0xBF, 0x00], &mut all);
+    if all != "+/+/AA==" {
+        return Err(format!("base64 of high bytes = {all:?}, expected \"+/+/AA==\""));
+    }
+    // 2 × 2 pixels; a PNG always starts with the same 8 bytes, "iVBORw0KGgo" in base64.
+    let url = png_data_url(2, 2, &[0x10, 0x20, 0x30, 255].repeat(4))?;
+    let prefix = "data:image/png;base64,";
+    if !url.starts_with(&format!("{prefix}iVBORw0KGgo")) || (url.len() - prefix.len()) % 4 != 0 {
+        return Err(format!("unexpected data URL: {url}"));
+    }
+    Ok(format!("RFC 4648 vectors pass; a 2×2 PNG is a {}-character data URL", url.len()))
+}
+
 /// Decodes a PNG into opaque BGRA `(w, h, pixels)`.
 pub fn decode_png(data: &[u8]) -> Result<(i32, i32, Vec<u8>), String> {
     let mut dec = png::Decoder::new(data);

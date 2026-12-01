@@ -269,7 +269,7 @@ impl Btn {
             Btn::Record(Format::Gif) => "Record a GIF of this area (G)   ·   Tab switches to MP4",
             Btn::Record(Format::Mp4) => "Record an MP4 of this area (G)   ·   Tab switches to GIF",
             Btn::Pin => "Pin to the screen, to compare (Ctrl+P)",
-            Btn::Copy => "Copy to clipboard (Ctrl+C)",
+            Btn::Copy => "Copy to clipboard (Ctrl+C)   ·   Ctrl+Shift+C copies a base64 data URL",
             Btn::Save => "Save as PNG (Ctrl+S)",
             Btn::Close => "Close (Esc)",
             Btn::Custom => "Custom color…",
@@ -362,6 +362,9 @@ pub enum Mode {
 pub enum Action {
     Close,
     Copy,
+    /// Copy the image as text, a `data:image/png;base64,…` URL; otherwise
+    /// the same as [`Action::Copy`].
+    CopyDataUrl,
     Save,
     /// Copy the image and keep it on screen in a floating window.
     Pin,
@@ -2072,6 +2075,7 @@ impl Editor {
             _ if ctrl => {
                 let key = vk as u8;
                 match key {
+                    b'C' if shift && self.sel.is_some() && !self.select_only() => action = Some(Action::CopyDataUrl),
                     b'C' if self.sel.is_some() => action = Some(self.finish()),
                     b'S' if self.sel.is_some() => action = Some(Action::Save),
                     b'P' if self.sel.is_some() && !self.select_only() => action = Some(Action::Pin),
@@ -2276,9 +2280,12 @@ pub fn pin_mode_selftest(fonts: Arc<Fonts>) -> Result<String, String> {
     };
     let check = |ok: bool, what: &str| if ok { Ok(()) } else { Err(what.to_string()) };
     let ctrl = Mods { ctrl: true, shift: false };
+    let ctrl_shift = Mods { ctrl: true, shift: true };
 
     let mut ov = editor(Mode::Capture);
     check(matches!(ov.on_key(key::ENTER, Mods::default()), Some(Action::Copy)), "Enter didn't copy")?;
+    check(matches!(ov.on_key(b'C' as u16, ctrl), Some(Action::Copy)), "Ctrl+C didn't copy")?;
+    check(matches!(ov.on_key(b'C' as u16, ctrl_shift), Some(Action::CopyDataUrl)), "Ctrl+Shift+C didn't copy a data URL")?;
     check(matches!(ov.on_key(b'P' as u16, ctrl), Some(Action::Pin)), "Ctrl+P didn't pin")?;
     let pin = ov.layout().and_then(|l| l.buttons.iter().find(|b| b.0 == Btn::Pin).map(|b| b.1));
     let Some(pin) = pin else { return Err("no Pin button next to Copy".into()) };
@@ -2308,11 +2315,13 @@ pub fn pin_mode_selftest(fonts: Arc<Fonts>) -> Result<String, String> {
     let mut ov = editor(Mode::EditPin);
     check(matches!(ov.on_key(key::ENTER, Mods::default()), Some(Action::Pin)), "Enter didn't update the pin")?;
     check(matches!(ov.on_key(b'C' as u16, ctrl), Some(Action::Pin)), "Ctrl+C didn't update the pin")?;
+    check(matches!(ov.on_key(b'C' as u16, ctrl_shift), Some(Action::CopyDataUrl)), "Ctrl+Shift+C didn't copy a data URL of the pin")?;
     check(matches!(ov.on_down(250, 200, true), Some(Action::Pin)), "double-click didn't update the pin")?;
     check(ov.layout().is_some(), "editing a pin has no toolbars")?;
 
     let mut ov = editor(Mode::Record);
     check(ov.on_key(b'P' as u16, ctrl).is_none(), "Ctrl+P pinned in recording mode")?;
+    check(!matches!(ov.on_key(b'C' as u16, ctrl_shift), Some(Action::CopyDataUrl)), "Ctrl+Shift+C copied a data URL in recording mode")?;
 
     // Tab switches the recording format, both when choosing the area to
     // record and in the editor, and the request carries it.
@@ -2344,7 +2353,7 @@ pub fn pin_mode_selftest(fonts: Arc<Fonts>) -> Result<String, String> {
     check((lw, lh) == (pw, ph) && base == picture, "the picture didn't come back unchanged")?;
     check(format!("{back:?}") == format!("{shapes:?}"), "the drawings didn't come back unchanged")?;
     check(matches!(ov.on_key(key::ENTER, Mods::default()), Some(Action::Pin)), "Enter didn't finish the edit")?;
-    Ok("Enter copies, Ctrl+P pins; Ctrl+PrtSc pins on selection; editing restores picture and drawings".into())
+    Ok("Enter copies, Ctrl+Shift+C copies a data URL, Ctrl+P pins; Ctrl+PrtSc pins on selection; editing restores picture and drawings".into())
 }
 
 /// Renders the overlay into a PNG without showing a window (debug self-test).

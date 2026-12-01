@@ -54,6 +54,7 @@ const ID_ACTUAL: usize = 3;
 const ID_CLOSE: usize = 4;
 const ID_CLOSE_ALL: usize = 5;
 const ID_EDIT: usize = 6;
+const ID_COPY_DATA_URL: usize = 7;
 const ID_OPACITY: usize = 10;
 
 struct PinWin {
@@ -258,6 +259,14 @@ unsafe fn copy(hwnd: HWND, s: &mut PinWin) {
     redraw(hwnd, &s.pin);
 }
 
+/// Copies the picture as a `data:image/png;base64,…` URL.
+unsafe fn copy_data_url(hwnd: HWND, s: &mut PinWin) {
+    let (w, h, px) = s.pin.image();
+    let ok = util::png_data_url(w, h, px).is_ok_and(|url| clipboard::set_text(hwnd, &url));
+    s.pin.set_badge(if ok { "Copied as a data URL".into() } else { "The clipboard is busy, try again".into() });
+    redraw(hwnd, &s.pin);
+}
+
 /// The save dialog is modal, so it runs without a borrow of the state.
 unsafe fn save(hwnd: HWND, p: *mut PinWin) {
     let Some(path) = overlay::save_dialog(hwnd) else { return };
@@ -299,6 +308,7 @@ unsafe fn show_menu(hwnd: HWND, p: *mut PinWin) {
     };
     item(menu, ID_EDIT, "Edit…\tCtrl+E", 0);
     item(menu, ID_COPY, "Copy\tCtrl+C", 0);
+    item(menu, ID_COPY_DATA_URL, "Copy as base64 data URL\tCtrl+Shift+C", 0);
     item(menu, ID_SAVE, "Save as…\tCtrl+S", 0);
     AppendMenuW(menu, MF_SEPARATOR, 0, null());
     item(menu, ID_ACTUAL, "Actual size (100%)\tCtrl+0", if current_zoom == 1.0 { MF_GRAYED } else { 0 });
@@ -322,6 +332,7 @@ unsafe fn show_menu(hwnd: HWND, p: *mut PinWin) {
     match cmd {
         ID_EDIT => edit(hwnd, &*p),
         ID_COPY => copy(hwnd, &mut *p),
+        ID_COPY_DATA_URL => copy_data_url(hwnd, &mut *p),
         ID_SAVE => save(hwnd, p),
         ID_ACTUAL => zoom(hwnd, &mut *p, 0, BORDER, BORDER, true),
         ID_CLOSE => {
@@ -519,6 +530,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     SetWindowPos(hwnd, null_mut(), r.left + dx, r.top + dy, 0, 0, SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOSIZE);
                 }
                 _ if ctrl() && vk == b'E' as u16 => edit(hwnd, &*p),
+                _ if ctrl() && shift() && vk == b'C' as u16 => copy_data_url(hwnd, &mut *p),
                 _ if ctrl() && vk == b'C' as u16 => copy(hwnd, &mut *p),
                 _ if ctrl() && vk == b'S' as u16 => save(hwnd, p),
                 _ if ctrl() && vk == b'0' as u16 => zoom(hwnd, &mut *p, 0, BORDER, BORDER, true),

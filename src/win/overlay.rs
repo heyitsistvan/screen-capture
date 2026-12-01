@@ -318,9 +318,13 @@ unsafe fn perform(hwnd: HWND, p: *mut Shell, action: Action) {
         Action::Close => {
             DestroyWindow(hwnd);
         }
-        Action::Copy => {
+        Action::Copy | Action::CopyDataUrl => {
             let Some((w, h, px)) = (*p).editor.final_image() else { return };
-            if clipboard::set_image(hwnd, w, h, &px) {
+            let ok = match action {
+                Action::CopyDataUrl => util::png_data_url(w, h, &px).is_ok_and(|url| clipboard::set_text(hwnd, &url)),
+                _ => clipboard::set_image(hwnd, w, h, &px),
+            };
+            if ok {
                 captured(p, w, h, px, false);
                 DestroyWindow(hwnd);
             } else {

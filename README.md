@@ -89,6 +89,8 @@ On Windows, Alt/Win+PrtSc are left alone, so the Windows built-ins keep working.
   a mosaic of its colors instead. The result is frozen when you draw it, so in recordings nothing
   typed behind it shows.
 - **Ctrl+C**, **Enter** or **double-click** copies the image to the clipboard and closes.
+  **Ctrl+Shift+C** copies it as a base64 data URL instead (`data:image/png;base64,…`, as text),
+  to paste straight into HTML, CSS, Markdown or JSON.
   **Ctrl+P** or the pin button copies it and pins it on screen. **Ctrl+S** saves a PNG. **Ctrl+Z / Ctrl+Y** undo/redo. **G** (or the GIF / MP4 button) records the selection; **Tab** switches between GIF and MP4.
   **Esc** closes. **Right-click** steps back (cancels tool, then selection, then closes).
 
@@ -121,9 +123,9 @@ you can compare it with the screen as it changes (or with another pin):
 - **Mouse wheel** zooms (10–800%, around the cursor); **Ctrl+0** goes back to 100%.
 - **Ctrl+wheel** changes its opacity: lower it and lay the old capture over the live screen to see
   what moved.
-- **Ctrl+C** copies it, **Ctrl+S** saves it, **Esc** or **double-click** closes it. On Windows,
-  **right-click** opens a menu with these, edit, opacity presets and "Close all pins"; on Linux it
-  shows the controls again.
+- **Ctrl+C** copies it, **Ctrl+Shift+C** copies it as a base64 data URL, **Ctrl+S** saves it,
+  **Esc** or **double-click** closes it. On Windows, **right-click** opens a menu with these, edit,
+  opacity presets and "Close all pins"; on Linux it shows the controls again.
 - Pins hide while you take a new capture, so they don't end up in it. (Recordings show them.)
 
 **Recent captures** in the tray menu lists the last 10 captures (copied, saved or pinned) with

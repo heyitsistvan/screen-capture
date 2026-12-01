@@ -599,6 +599,11 @@ impl App {
         self.clipboard().is_some_and(|c| c.set_image(image).is_ok())
     }
 
+    /// Puts text on the clipboard; false if that failed.
+    fn set_clipboard_text(&mut self, text: String) -> bool {
+        self.clipboard().is_some_and(|c| c.set_text(text).is_ok())
+    }
+
     /// Keeps a finished capture in the history (compressed on a worker
     /// thread).
     fn remember(&self, w: i32, h: i32, pixels: Vec<u8>, at: (i32, i32)) {
@@ -678,6 +683,12 @@ impl App {
                 let ok = self.set_clipboard_image(w, h, &px);
                 self.pins[i].badge(if ok { "Copied" } else { "Couldn't copy to the clipboard" });
             }
+            PinEvent::CopyDataUrl => {
+                let (w, h, px) = self.pins[i].pin.image();
+                let url = util::png_data_url(w, h, px);
+                let ok = url.is_ok_and(|url| self.set_clipboard_text(url));
+                self.pins[i].badge(if ok { "Copied as a data URL" } else { "Couldn't copy to the clipboard" });
+            }
             PinEvent::Save => {
                 if self.dialog_open {
                     return;
@@ -698,11 +709,15 @@ impl App {
         let Some(ed) = self.editor.as_mut() else { return };
         match action {
             Action::Close => self.close_editor(),
-            Action::Copy => {
+            Action::Copy | Action::CopyDataUrl => {
                 let Some((w, h, px)) = ed.editor.final_image() else { return };
                 let at = ed.editor.selection_on_screen().map_or((0, 0), |r| (r.l, r.t));
                 let update = self.edit.as_ref().map(|e| e.target).map(|target| PinUpdate { target, layers: layers(ed) });
-                if self.set_clipboard_image(w, h, &px) {
+                let ok = match action {
+                    Action::CopyDataUrl => util::png_data_url(w, h, &px).is_ok_and(|url| self.set_clipboard_text(url)),
+                    _ => self.set_clipboard_image(w, h, &px),
+                };
+                if ok {
                     if let Some(u) = update {
                         self.update_pin(el, u, w, h, px.clone(), at);
                     }
@@ -766,7 +781,7 @@ impl App {
             }
             Action::CopyColor => {
                 let hex = ed.editor.color_under_cursor();
-                let ok = self.clipboard().is_some_and(|c| c.set_text(hex.clone()).is_ok());
+                let ok = self.set_clipboard_text(hex.clone());
                 if let Some(ed) = self.editor.as_mut() {
                     ed.editor.show_flash(if ok { format!("Copied {hex}") } else { "Couldn't copy to the clipboard".into() });
                     ed.sync();

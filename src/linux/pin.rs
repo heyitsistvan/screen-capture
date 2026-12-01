@@ -40,6 +40,8 @@ const SETTLE: Duration = Duration::from_millis(300);
 pub enum PinEvent {
     Close,
     Copy,
+    /// Copy as a `data:image/png;base64,…` URL (Ctrl+Shift+C).
+    CopyDataUrl,
     Save,
     Edit,
 }
@@ -360,6 +362,7 @@ impl PinWindow {
                     Key::Named(NamedKey::ArrowDown) => self.nudge(0, step),
                     Key::Character(c) if self.ctrl => match c.to_lowercase().as_str() {
                         "e" => return Some(PinEvent::Edit),
+                        "c" if self.shift => return Some(PinEvent::CopyDataUrl),
                         "c" => return Some(PinEvent::Copy),
                         "s" => return Some(PinEvent::Save),
                         "0" => self.zoom(0, true, (BORDER, BORDER)),

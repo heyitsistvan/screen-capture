@@ -86,6 +86,7 @@ pub fn run(dir: &Path, photos: Option<&Path>) -> i32 {
     #[cfg(windows)]
     check("pin window", crate::win::pin::selftest(fonts.clone()));
     check("history", crate::history::selftest());
+    check("data URL", crate::util::base64_selftest());
 
     check("outlines", {
         // Every palette color as arrow + text, on a light and a dark panel,
