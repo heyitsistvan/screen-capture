@@ -147,6 +147,11 @@ const TOOLS: [(Tool, Icon, &str, u8); 9] = [
 
 const TIMER_CARET: usize = 1;
 const TIMER_FLASH: usize = 2;
+/// Hides a drawing's × a moment after the pointer left it.
+const TIMER_REMOVE: usize = 3;
+/// How long a drawing's × stays after the pointer left it: time to reach it
+/// (live, clicks between the drawing and its × go to the windows underneath).
+const REMOVE_LINGER_MS: u32 = 900;
 const MAG_CELLS: i32 = 15;
 
 /// Settings that carry over between captures. Sizes are in 96-DPI pixels.
@@ -254,6 +259,8 @@ enum Btn {
     Copy,
     Save,
     Close,
+    /// Removes every drawing (live only).
+    Clear,
     Swatch(usize),
     Custom,
     Outline(OutlineMode),
@@ -272,6 +279,7 @@ impl Btn {
             Btn::Copy => "Copy to clipboard (Ctrl+C)   ·   Ctrl+Shift+C copies a base64 data URL",
             Btn::Save => "Save as PNG (Ctrl+S)",
             Btn::Close => "Close (Esc)",
+            Btn::Clear => "Clear all drawings",
             Btn::Custom => "Custom color…",
             Btn::Outline(OutlineMode::Off) => "No outline (O)",
             Btn::Outline(OutlineMode::Auto) => "Automatic outline: black or white, whichever stands out (O)",
@@ -292,6 +300,7 @@ impl Btn {
             Btn::Copy => Icon::Copy,
             Btn::Save => Icon::Save,
             Btn::Close => Icon::Close,
+            Btn::Clear => Icon::Trash,
             Btn::Custom => Icon::Plus,
             Btn::Color | Btn::Swatch(_) | Btn::Outline(_) => return None,
         })
@@ -332,6 +341,10 @@ enum Drag {
     Resize { h: Handle, orig: Rect, sx: i32, sy: i32 },
     Draw,
     Button(Btn),
+    /// Pressing the × of drawing `index`.
+    Remove(usize),
+    /// Live: dragging the toolbar by its background, from `orig`.
+    MoveBar { sx: i32, sy: i32, orig: (i32, i32) },
 }
 
 struct TextEdit {
@@ -355,6 +368,13 @@ pub enum Mode {
     EditPin,
     /// Select an area to record, as a GIF or an MP4 (Shift+PrtSc).
     Record,
+    /// Drawing on an area while it's being recorded. The window is
+    /// see-through (the live screen shows, not a screenshot), the area is
+    /// set with [`Editor::preset`] and fixed, and only the drawing toolbar
+    /// shows: nothing finishes or closes here, the recording bar does that.
+    /// The shell passes [`Editor::live_layer`] on to the recording.
+    #[cfg_attr(not(windows), allow(dead_code))] // only the Windows shell draws on recordings so far
+    Live,
 }
 
 /// Things the window shell does after an input handler returns, because they
@@ -392,6 +412,8 @@ enum Part {
     Hint,
     Mag,
     Flash,
+    /// The × on the drawing under the cursor.
+    Remove,
 }
 
 pub struct Editor {
@@ -402,6 +424,23 @@ pub struct Editor {
     instant_pin: bool,
     /// Finishing (Enter, double-click, Ctrl+C) pins instead of just copying.
     finish_pins: bool,
+    /// Drawing on a recording in progress ([`Mode::Live`]).
+    live: bool,
+    /// Live: pixels of the screen under (part of) the area, from the shell,
+    /// which pixelate and the automatic outline work from, and where they
+    /// are.
+    backdrop: Vec<u8>,
+    backdrop_at: Rect,
+    /// Live: where the user dragged the toolbar to (its top-left), if they
+    /// did.
+    bar_at: Option<(i32, i32)>,
+    /// Live: whether the area was last painted catching the mouse.
+    painted_catching: bool,
+    /// Live: where the shape being drawn and the text being typed were last
+    /// painted, to repaint only around them.
+    painted_bounds: Option<Rect>,
+    /// Live: the recording bar, which the toolbar keeps clear of.
+    avoid: Option<Rect>,
     /// Screen position of the window's (0, 0).
     ox: i32,
     oy: i32,
@@ -436,6 +475,11 @@ pub struct Editor {
     palette_open: bool,
     flash: Option<String>,
     last_parts: Vec<(Part, Rect)>,
+    /// The drawing whose × shows (the one under the cursor, or just left).
+    remove_for: Option<usize>,
+    /// The pointer left that drawing and its ×; it hides when TIMER_REMOVE
+    /// fires.
+    remove_linger: bool,
 }
 
 /// Copies rectangle `r` (destination coordinates) from `src`, whose pixel
@@ -446,6 +490,31 @@ fn blit(src: &[u8], src_w: i32, sx0: i32, sy0: i32, dst: &mut [u8], dst_w: i32, 
         let s = (((y - sy0) * src_w + (r.l - sx0)) * 4) as usize;
         let d = ((y * dst_w + r.l) * 4) as usize;
         dst[d..d + n].copy_from_slice(&src[s..s + n]);
+    }
+}
+
+/// Sets every pixel of rectangle `r` to the BGRA word `px`.
+fn fill_rect(buf: &mut [u8], w: i32, r: Rect, px: u32) {
+    let bytes = px.to_le_bytes();
+    for y in r.t..r.b {
+        let i = ((y * w + r.l) * 4) as usize;
+        for p in buf[i..i + r.w() as usize * 4].chunks_exact_mut(4) {
+            p.copy_from_slice(&bytes);
+        }
+    }
+}
+
+/// Makes the fully transparent pixels of `r` the faintest black (alpha 1).
+/// Windows lets clicks through a layered window where it's fully transparent;
+/// this keeps them while staying invisible.
+fn catch_mouse(buf: &mut [u8], w: i32, r: Rect) {
+    for y in r.t..r.b {
+        let i = ((y * w + r.l) * 4) as usize;
+        for p in buf[i..i + r.w() as usize * 4].chunks_exact_mut(4) {
+            if p[3] == 0 {
+                p.copy_from_slice(&[0, 0, 0, 1]);
+            }
+        }
     }
 }
 
@@ -471,7 +540,9 @@ fn same_text(a: &Shape, b: &Shape) -> bool {
 impl Editor {
     pub fn new(host: Box<dyn Host>, screen: Screen, fonts: Arc<Fonts>, mode: Mode, scale: f32) -> Box<Editor> {
         let Screen { w, h, pixels: shot, monitors, windows, mouse, origin } = screen;
-        let mut dim = shot.clone();
+        let live = mode == Mode::Live;
+        // Live there's no screenshot: the window is transparent.
+        let mut dim = if live { Vec::new() } else { shot.clone() };
         for p in dim.chunks_exact_mut(4) {
             p[0] >>= 1;
             p[1] >>= 1;
@@ -482,6 +553,13 @@ impl Editor {
             record_mode: mode == Mode::Record,
             instant_pin: mode == Mode::Pin,
             finish_pins: mode == Mode::EditPin,
+            live,
+            backdrop: Vec::new(),
+            backdrop_at: Rect::default(),
+            bar_at: None,
+            painted_catching: false,
+            painted_bounds: None,
+            avoid: None,
             ox: origin.0,
             oy: origin.1,
             w,
@@ -514,6 +592,8 @@ impl Editor {
             palette_open: false,
             flash: None,
             last_parts: Vec::new(),
+            remove_for: None,
+            remove_linger: false,
         });
         ed.hover_win = ed.window_at(ed.mouse.0, ed.mouse.1);
         ed.last_parts = ed.scene_parts();
@@ -608,6 +688,9 @@ impl Editor {
     }
 
     fn hit_handle(&self, x: i32, y: i32) -> Option<Handle> {
+        if self.live {
+            return None; // the recorded area is fixed
+        }
         let s = self.sel?;
         let tol = self.px(6.0).max(4);
         let (cx, cy) = s.center();
@@ -664,6 +747,9 @@ impl Editor {
 
         let mut vitems: Vec<Option<Btn>> = TOOLS.iter().map(|t| Some(Btn::Tool(t.0))).collect();
         vitems.extend([None, Some(Btn::Color), None, Some(Btn::Undo), Some(Btn::Redo)]);
+        if self.live {
+            vitems.push(Some(Btn::Clear));
+        }
         let nb = vitems.iter().filter(|i| i.is_some()).count() as i32;
         let ns = vitems.len() as i32 - nb;
         let (vw, vh) = (b + 2 * p, 2 * p + nb * b + ns * sep);
@@ -674,25 +760,49 @@ impl Editor {
         } else {
             sel.r - gap - vw
         };
-        let vy = (sel.b - vh).min(mon.b - vh).max(mon.t);
+        let mut vx = vx;
+        let mut vy = (sel.b - vh).min(mon.b - vh).max(mon.t);
+        if let Some(avoid) = self.avoid {
+            // Live, the recording bar may sit there (both inside a full-screen
+            // area): go to the top instead, or else above the bar.
+            let clamp = |y: i32| y.min(mon.b - vh).max(mon.t);
+            if !Rect::xywh(vx, vy, vw, vh).intersect(&avoid).is_empty() {
+                vy = clamp(sel.t);
+                if !Rect::xywh(vx, vy, vw, vh).intersect(&avoid).is_empty() {
+                    vy = clamp(avoid.t - gap - vh);
+                }
+            }
+        }
+        if let Some((x, y)) = self.bar_at {
+            (vx, vy) = (x.clamp(0, (self.w - vw).max(0)), y.clamp(0, (self.h - vh).max(0)));
+        }
         let vbar = Rect::xywh(vx, vy, vw, vh);
 
+        // Live, the recording bar stands in for the actions.
         let rec = Btn::Record(self.prefs.format);
-        let hitems = [Some(rec), None, Some(Btn::Pin), Some(Btn::Copy), Some(Btn::Save), None, Some(Btn::Close)];
-        let hb = hitems.iter().filter(|i| i.is_some()).count() as i32;
-        let (hw, hh) = (2 * p + hb * b + (hitems.len() as i32 - hb) * sep, b + 2 * p);
-        let hy = if sel.b + gap + hh <= mon.b {
-            sel.b + gap
-        } else if sel.t - gap - hh >= mon.t {
-            sel.t - gap - hh
+        let hitems: &[Option<Btn>] = if self.live {
+            &[]
         } else {
-            sel.b - gap - hh
+            &[Some(rec), None, Some(Btn::Pin), Some(Btn::Copy), Some(Btn::Save), None, Some(Btn::Close)]
         };
-        let mut hx = (sel.r - hw).min(mon.r - hw).max(mon.l);
-        if !Rect::xywh(hx, hy, hw, hh).intersect(&vbar).is_empty() {
-            hx = if vbar.l - gap - hw >= mon.l { vbar.l - gap - hw } else { vbar.r + gap };
-        }
-        let hbar = Rect::xywh(hx, hy, hw, hh);
+        let hbar = if self.live {
+            Rect::default()
+        } else {
+            let hb = hitems.iter().filter(|i| i.is_some()).count() as i32;
+            let (hw, hh) = (2 * p + hb * b + (hitems.len() as i32 - hb) * sep, b + 2 * p);
+            let hy = if sel.b + gap + hh <= mon.b {
+                sel.b + gap
+            } else if sel.t - gap - hh >= mon.t {
+                sel.t - gap - hh
+            } else {
+                sel.b - gap - hh
+            };
+            let mut hx = (sel.r - hw).min(mon.r - hw).max(mon.l);
+            if !Rect::xywh(hx, hy, hw, hh).intersect(&vbar).is_empty() {
+                hx = if vbar.l - gap - hw >= mon.l { vbar.l - gap - hw } else { vbar.r + gap };
+            }
+            Rect::xywh(hx, hy, hw, hh)
+        };
 
         let mut buttons = Vec::new();
         let mut seps = Vec::new();
@@ -710,7 +820,7 @@ impl Editor {
             }
         }
         let mut x = hbar.l + p;
-        for it in hitems {
+        for &it in hitems {
             match it {
                 Some(btn) => {
                     buttons.push((btn, Rect::xywh(x, hbar.t + p, b, b), Bar::H));
@@ -763,6 +873,12 @@ impl Editor {
         self.layout().is_some_and(|l| {
             l.vbar.contains(x, y) || l.hbar.contains(x, y) || l.palette.is_some_and(|p| p.contains(x, y))
         })
+    }
+
+    /// Live: whether a point is on the toolbar's background, which drags it
+    /// (it can be in the way: over a full-screen area it sits inside).
+    fn on_bar_background(&self, x: i32, y: i32) -> bool {
+        self.live && self.layout().is_some_and(|l| l.vbar.contains(x, y)) && self.hit_button(x, y).is_none()
     }
 
     fn label_rect(&self, text: &str, fpx: f32) -> (i32, i32) {
@@ -853,6 +969,9 @@ impl Editor {
     }
 
     fn show_magnifier(&self) -> bool {
+        if self.live {
+            return false;
+        }
         match self.drag {
             Drag::NewSel { .. } | Drag::Resize { .. } => true,
             Drag::None | Drag::Pending => self.sel.is_none(),
@@ -892,7 +1011,9 @@ impl Editor {
         let mut v = Vec::new();
         let hs = self.handle_size() + 3;
         if let Some(sel) = self.sel {
-            v.push((Part::Sel, sel.inflate(hs).union(&self.size_label(sel).0)));
+            // Live there's no frame, handles or size label around the area.
+            let area = if self.live { sel } else { sel.inflate(hs).union(&self.size_label(sel).0) };
+            v.push((Part::Sel, area));
             if let Some(lay) = self.layout() {
                 v.push((Part::Bars, lay.vbar));
                 v.push((Part::Bars, lay.hbar));
@@ -916,6 +1037,9 @@ impl Editor {
         if let Some(r) = self.flash_rect() {
             v.push((Part::Flash, r));
         }
+        if let Some((r, _)) = self.remove_button() {
+            v.push((Part::Remove, r.inflate(2)));
+        }
         v
     }
 
@@ -924,8 +1048,12 @@ impl Editor {
     /// which keeps hovering over a maximized window cheap.
     fn invalidate(&mut self) {
         let new = self.scene_parts();
+        // Live, the area itself is repainted only where its drawings changed
+        // (see `live_damage`): the shell pushes repainted pixels to a window
+        // that may cover a whole monitor.
+        let live_damage = if self.live { self.live_damage() } else { None };
         for part in new.iter().chain(self.last_parts.iter()) {
-            let is_static = matches!(part.0, Part::Hover | Part::Hint);
+            let is_static = matches!(part.0, Part::Hover | Part::Hint) || (self.live && part.0 == Part::Sel);
             if is_static && new.contains(part) && self.last_parts.contains(part) {
                 continue;
             }
@@ -934,7 +1062,57 @@ impl Editor {
                 self.host.invalidate(r);
             }
         }
+        if let Some(r) = live_damage {
+            self.host.invalidate(r);
+        }
         self.last_parts = new;
+    }
+
+    /// Live: what to repaint of the area. All of it when the finished
+    /// drawings changed or it starts or stops catching the mouse; otherwise
+    /// around the shape being drawn and the text being typed, where they are
+    /// now and where they were.
+    fn live_damage(&mut self) -> Option<Rect> {
+        let sel = self.sel?;
+        let bounds = self.drawing_bounds();
+        let catching = self.catching();
+        let r = if !self.committed_ok || catching != self.painted_catching {
+            Some(sel)
+        } else if !self.comp_ok {
+            match (self.painted_bounds, bounds) {
+                (Some(a), Some(b)) => Some(a.union(&b)),
+                (a, b) => a.or(b),
+            }
+        } else {
+            None
+        };
+        self.painted_catching = catching;
+        self.painted_bounds = bounds;
+        r.map(|r| r.intersect(&sel)).filter(|r| !r.is_empty())
+    }
+
+    /// Where the shape being drawn and the text being typed are, with room
+    /// for stroke width, outline, arrowhead, caret and edit box.
+    fn drawing_bounds(&self) -> Option<Rect> {
+        let shape = self.current.as_ref().and_then(|s| {
+            let (lo, hi) = s.extent()?;
+            let pad = match s {
+                Shape::Pen { width, .. }
+                | Shape::Marker { width, .. }
+                | Shape::Line { width, .. }
+                | Shape::Arrow { width, .. }
+                | Shape::Rect { width, .. }
+                | Shape::Ellipse { width, .. } => width * 2.0 + 16.0,
+                _ => 8.0,
+            };
+            let (l, t) = ((lo.0 - pad).floor() as i32, (lo.1 - pad).floor() as i32);
+            Some(Rect::new(l, t, (hi.0 + pad).ceil() as i32 + 1, (hi.1 + pad).ceil() as i32 + 1))
+        });
+        let edit = self.edit_rect().map(|r| r.inflate(self.px(2.0) + 1));
+        match (shape, edit) {
+            (Some(a), Some(b)) => Some(a.union(&b)),
+            (a, b) => a.or(b),
+        }
     }
 
     // ----- composition ------------------------------------------------------
@@ -945,12 +1123,19 @@ impl Editor {
             return;
         }
         let (sw, sh) = (sel.w(), sel.h());
-        self.committed.resize(sw as usize * sh as usize * 4, 0);
-        let n = sw as usize * 4;
-        for y in 0..sh {
-            let src = (((sel.t + y) * self.w + sel.l) * 4) as usize;
-            let dst = y as usize * n;
-            self.committed[dst..dst + n].copy_from_slice(&self.shot[src..src + n]);
+        let len = sw as usize * sh as usize * 4;
+        if self.live {
+            // Drawings on a transparent layer, over the live screen.
+            self.committed.clear();
+            self.committed.resize(len, 0);
+        } else {
+            self.committed.resize(len, 0);
+            let n = sw as usize * 4;
+            for y in 0..sh {
+                let src = (((sel.t + y) * self.w + sel.l) * 4) as usize;
+                let dst = y as usize * n;
+                self.committed[dst..dst + n].copy_from_slice(&self.shot[src..src + n]);
+            }
         }
         annotate::render(&mut self.committed, sw, sh, &self.shapes, sel.l as f32, sel.t as f32, &self.fonts);
         self.committed_ok = true;
@@ -983,6 +1168,19 @@ impl Editor {
         self.comp.clear();
         self.comp.extend_from_slice(&self.committed);
         if let Some(cur) = &self.current {
+            if let (true, Shape::Pixelate { a, b, patch: None, .. }) = (self.live, cur) {
+                // The layer is see-through: preview the pixelation of the
+                // screen under it.
+                let at = self.backdrop_at.offset(-sel.l, -sel.t);
+                if self.backdrop.len() == at.w() as usize * at.h() as usize * 4 {
+                    let (l, t) = ((a.0.min(b.0) - ox).floor() as i32, (a.1.min(b.1) - oy).floor() as i32);
+                    let (r, bt) = ((a.0.max(b.0) - ox).ceil() as i32, (a.1.max(b.1) - oy).ceil() as i32);
+                    let area = Rect::new(l, t, r, bt).intersect(&Rect::new(0, 0, sw, sh)).intersect(&at);
+                    if !area.is_empty() {
+                        blit(&self.backdrop, at.w(), at.l, at.t, &mut self.comp, sw, area);
+                    }
+                }
+            }
             annotate::render_one(&mut self.comp, sw, sh, cur, ox, oy, &self.fonts);
         }
         if let (Some(e), Some(er)) = (&self.edit, edit_rect) {
@@ -1007,17 +1205,26 @@ impl Editor {
     pub fn render(&mut self, rects: &[Rect]) {
         let (w, h) = (self.w, self.h);
         let mut back = std::mem::take(&mut self.back);
+        let catching = self.catching();
         for rc in rects {
             let rc = rc.intersect(&self.bounds());
             if rc.is_empty() {
                 continue;
             }
-            blit(&self.dim, w, 0, 0, &mut back, w, rc);
+            if self.live {
+                fill_rect(&mut back, w, rc, 0);
+            } else {
+                blit(&self.dim, w, 0, 0, &mut back, w, rc);
+            }
             if let Some(sel) = self.sel {
                 self.ensure_comp();
                 let i = rc.intersect(&sel);
                 if !i.is_empty() {
                     blit(&self.comp, sel.w(), sel.l, sel.t, &mut back, w, i);
+                    if catching {
+                        // Invisible, but not see-through for the mouse.
+                        catch_mouse(&mut back, w, i);
+                    }
                 }
             } else if let Some(hw) = self.hover_rect() {
                 let i = rc.intersect(&hw);
@@ -1035,9 +1242,15 @@ impl Editor {
 
     fn draw_ui(&self, cv: &mut Canvas) {
         if let Some(sel) = self.sel {
-            self.draw_frame(cv, sel, !self.select_only());
-            let (lr, lt) = self.size_label(sel);
-            self.draw_label(cv, lr, &lt, self.pxf(12.0));
+            // Live, the recording's red frame marks the area.
+            if !self.live {
+                self.draw_frame(cv, sel, !self.select_only());
+                let (lr, lt) = self.size_label(sel);
+                self.draw_label(cv, lr, &lt, self.pxf(12.0));
+            }
+            if let Some((r, _)) = self.remove_button() {
+                self.draw_remove(cv, r);
+            }
             if let Some(lay) = self.layout() {
                 self.draw_bars(cv, &lay);
             }
@@ -1060,6 +1273,16 @@ impl Editor {
         if let (Some(r), Some(t)) = (self.flash_rect(), &self.flash) {
             self.draw_label(cv, r, t, self.pxf(12.0));
         }
+    }
+
+    /// A drawing's ×: a dark disc with a light ring, red when pointed at.
+    fn draw_remove(&self, cv: &mut Canvas, r: Rect) {
+        let (cx, cy) = ((r.l + r.r) as f32 / 2.0, (r.t + r.b) as f32 / 2.0);
+        let rad = r.w() as f32 / 2.0;
+        let hot = matches!(self.drag, Drag::Remove(_)) || self.on_remove(self.mouse.0, self.mouse.1);
+        cv.fill_circle(cx, cy, rad, Rgba(255, 255, 255, 215));
+        cv.fill_circle(cx, cy, rad - self.pxf(1.5), if hot { Rgba(229, 57, 53, 255) } else { Rgba(30, 31, 34, 240) });
+        cv.icon(Icon::Close, cx, cy, rad * 1.25, WHITE, &self.fonts);
     }
 
     fn draw_label(&self, cv: &mut Canvas, r: Rect, t: &str, fpx: f32) {
@@ -1087,7 +1310,9 @@ impl Editor {
     fn draw_bars(&self, cv: &mut Canvas, lay: &Layout) {
         let rad = self.pxf(7.0);
         cv.fill_rrect(lay.vbar, rad, BAR_BG);
-        cv.fill_rrect(lay.hbar, rad, BAR_BG);
+        if !lay.hbar.is_empty() {
+            cv.fill_rrect(lay.hbar, rad, BAR_BG);
+        }
         for s in &lay.seps {
             cv.fill_px(*s, Rgba(255, 255, 255, 40));
         }
@@ -1147,6 +1372,7 @@ impl Editor {
                     let enabled = match btn {
                         Btn::Undo => self.can_undo(),
                         Btn::Redo => !self.future.is_empty(),
+                        Btn::Clear => !self.shapes.is_empty() || self.edit.is_some(),
                         _ => true,
                     };
                     if active {
@@ -1295,9 +1521,22 @@ impl Editor {
         }
     }
 
-    /// Average brightness of the screenshot in an area (sampled).
+    /// The screen pixels drawings go on, and the editor rectangle they cover:
+    /// the screenshot, or live the latest backdrop. Empty when there's none
+    /// yet.
+    fn source(&self) -> (&[u8], Rect) {
+        let (px, at) = if self.live { (&self.backdrop, self.backdrop_at) } else { (&self.shot, self.bounds()) };
+        if px.len() == at.w() as usize * at.h() as usize * 4 {
+            (px, at)
+        } else {
+            (&[], Rect::default())
+        }
+    }
+
+    /// Average brightness of the screen in an area (sampled).
     fn background_luma(&self, area: Rect) -> u8 {
-        let r = area.intersect(&self.bounds());
+        let (src, at) = self.source();
+        let r = area.intersect(&at);
         if r.is_empty() {
             return 128;
         }
@@ -1305,8 +1544,8 @@ impl Editor {
         let (mut sum, mut n) = (0u64, 0u64);
         for y in (r.t..r.b).step_by(step as usize) {
             for x in (r.l..r.r).step_by(step as usize) {
-                let i = ((y * self.w + x) * 4) as usize;
-                sum += annotate::luma(Rgba(self.shot[i + 2], self.shot[i + 1], self.shot[i], 255)) as u64;
+                let i = (((y - at.t) * at.w() + x - at.l) * 4) as usize;
+                sum += annotate::luma(Rgba(src[i + 2], src[i + 1], src[i], 255)) as u64;
                 n += 1;
             }
         }
@@ -1346,6 +1585,7 @@ impl Editor {
     fn snapshot(&mut self) {
         self.history.push(self.shapes.clone());
         self.future.clear();
+        self.forget_remove();
     }
 
     fn push_shape(&mut self, s: Shape) {
@@ -1358,15 +1598,28 @@ impl Editor {
     }
 
     /// Makes a pixelate shape's final, safe pixels (text scrambled via OCR)
-    /// from the clean screenshot. Frozen with the shape, so GIFs can't reveal
-    /// changes happening underneath either.
+    /// from the clean screenshot (live, from the screen under the area).
+    /// Frozen with the shape, so recordings can't reveal changes happening
+    /// underneath either.
     fn finish_pixelate(&mut self, s: &mut Shape) {
         if s.is_degenerate() {
             return;
         }
         if let Shape::Pixelate { a, b, block, seed, patch } = s {
             self.host.set_cursor(Cursor::Wait);
-            *patch = annotate::make_patch(&self.shot, self.w, self.h, *a, *b, *block, *seed, &self.fonts);
+            let (src, at) = self.source();
+            let (ox, oy) = (at.l as f32, at.t as f32);
+            let made = annotate::make_patch(src, at.w(), at.h(), (a.0 - ox, a.1 - oy), (b.0 - ox, b.1 - oy), *block, *seed, &self.fonts)
+                .map(|mut p| {
+                    p.x += at.l;
+                    p.y += at.t;
+                    p
+                });
+            // Live, a moved pixelate keeps its old pixels if there's nothing
+            // to make new ones from: never plain pixelation in a recording.
+            if made.is_some() || !self.live {
+                *patch = made;
+            }
         }
     }
 
@@ -1393,6 +1646,7 @@ impl Editor {
     }
 
     fn undo(&mut self) {
+        self.forget_remove();
         if let Some(e) = self.edit.take() {
             self.host.kill_timer(TIMER_CARET);
             // Abandoning a re-edit puts the original text back.
@@ -1410,8 +1664,92 @@ impl Editor {
     }
 
     fn redo(&mut self) {
+        self.forget_remove();
         if let Some(next) = self.future.pop() {
             self.history.push(std::mem::replace(&mut self.shapes, next));
+            self.committed_ok = false;
+        }
+    }
+
+    /// Where a drawing is, with its stroke (roughly: not arrowheads or
+    /// outlines).
+    fn shape_rect(&self, s: &Shape) -> Option<Rect> {
+        let (lo, hi) = match s {
+            Shape::Text { pos, text, size, .. } => {
+                let (w, h) = text::measure(&self.fonts.bold, text, *size);
+                (*pos, (pos.0 + w, pos.1 + h))
+            }
+            _ => s.extent()?,
+        };
+        let pad = match s {
+            Shape::Pen { width, .. }
+            | Shape::Marker { width, .. }
+            | Shape::Line { width, .. }
+            | Shape::Arrow { width, .. }
+            | Shape::Rect { width, .. }
+            | Shape::Ellipse { width, .. } => width / 2.0,
+            _ => 0.0,
+        };
+        Some(Rect::new(
+            (lo.0 - pad).floor() as i32,
+            (lo.1 - pad).floor() as i32,
+            (hi.0 + pad).ceil() as i32,
+            (hi.1 + pad).ceil() as i32,
+        ))
+    }
+
+    /// The × that removes the drawing under the cursor: on its top-right
+    /// corner, kept inside the area; not while dragging something.
+    fn remove_button(&self) -> Option<(Rect, usize)> {
+        if !matches!(self.drag, Drag::None | Drag::Remove(_)) {
+            return None;
+        }
+        let (sel, i) = (self.sel?, self.remove_for?);
+        let b = self.shape_rect(self.shapes.get(i)?)?;
+        let r = self.px(9.0).max(6);
+        let cx = b.r.clamp(sel.l + r, (sel.r - r - 1).max(sel.l + r));
+        let cy = b.t.clamp(sel.t + r, (sel.b - r - 1).max(sel.t + r));
+        Some((Rect::new(cx - r, cy - r, cx + r + 1, cy + r + 1), i))
+    }
+
+    /// Whether a point is on the × (a little more forgiving than it looks).
+    fn on_remove(&self, x: i32, y: i32) -> bool {
+        self.remove_button().is_some_and(|(r, _)| r.inflate(self.px(2.0)).contains(x, y))
+    }
+
+    /// Shows the × of the drawing under `at`. After the pointer leaves the
+    /// drawing and its ×, the × stays a moment, time to reach it.
+    fn hover_remove(&mut self, at: Option<(i32, i32)>) {
+        let on_x = at.is_some_and(|(x, y)| self.on_remove(x, y));
+        let under = at.and_then(|(x, y)| self.shape_under(x, y, false));
+        if on_x || under.is_some() {
+            if !on_x {
+                self.remove_for = under;
+            }
+            if self.remove_linger {
+                self.remove_linger = false;
+                self.host.kill_timer(TIMER_REMOVE);
+            }
+        } else if self.remove_for.is_some() && !self.remove_linger {
+            self.remove_linger = true;
+            self.host.set_timer(TIMER_REMOVE, REMOVE_LINGER_MS);
+        }
+    }
+
+    /// Hides the × at once (the drawings are changing: indices move).
+    fn forget_remove(&mut self) {
+        self.remove_for = None;
+        if self.remove_linger {
+            self.remove_linger = false;
+            self.host.kill_timer(TIMER_REMOVE);
+        }
+    }
+
+    /// Removes drawing `i` (undo brings it back).
+    fn remove_shape(&mut self, i: usize) {
+        if i < self.shapes.len() {
+            self.snapshot();
+            self.shapes.remove(i);
             self.committed_ok = false;
         }
     }
@@ -1452,9 +1790,13 @@ impl Editor {
 
     /// The screenshot's color under the cursor, as `#RRGGBB`.
     pub fn color_under_cursor(&self) -> String {
-        let (x, y) = (self.mouse.0.clamp(0, self.w - 1), self.mouse.1.clamp(0, self.h - 1));
-        let k = ((y * self.w + x) * 4) as usize;
-        format!("#{:02X}{:02X}{:02X}", self.shot[k + 2], self.shot[k + 1], self.shot[k])
+        let (src, at) = self.source();
+        if at.is_empty() {
+            return "#000000".into();
+        }
+        let (x, y) = (self.mouse.0.clamp(at.l, at.r - 1) - at.l, self.mouse.1.clamp(at.t, at.b - 1) - at.t);
+        let k = ((y * at.w() + x) * 4) as usize;
+        format!("#{:02X}{:02X}{:02X}", src[k + 2], src[k + 1], src[k])
     }
 
     /// The next step number: one more than the highest so far.
@@ -1568,6 +1910,9 @@ impl Editor {
     /// The selection as layers: its pixels without drawings, and the drawings
     /// relative to its top-left corner (so a pin can be edited again).
     pub fn layers(&mut self) -> Option<(i32, i32, Vec<u8>, Vec<Shape>)> {
+        if self.live {
+            return None; // there's no screenshot
+        }
         self.commit_edit();
         self.current = None;
         let sel = self.sel?;
@@ -1638,13 +1983,15 @@ impl Editor {
             Handle::NE | Handle::SW => Cursor::SizeNESW,
         };
         let id = match self.drag {
-            Drag::Move { .. } | Drag::MoveShape { .. } | Drag::MoveEdit { .. } => Cursor::Move,
+            Drag::Move { .. } | Drag::MoveShape { .. } | Drag::MoveEdit { .. } | Drag::MoveBar { .. } => Cursor::Move,
             Drag::Resize { h, .. } => handle_cursor(h),
             Drag::Draw | Drag::NewSel { .. } | Drag::Pending => Cursor::Cross,
-            Drag::Button(_) => Cursor::Hand,
+            Drag::Button(_) | Drag::Remove(_) => Cursor::Hand,
             Drag::None => {
-                if self.hit_button(x, y).is_some() {
+                if self.hit_button(x, y).is_some() || self.on_remove(x, y) {
                     Cursor::Hand
+                } else if self.on_bar_background(x, y) {
+                    Cursor::Move
                 } else if self.on_ui(x, y) {
                     Cursor::Arrow
                 } else if let Some(sel) = self.sel {
@@ -1658,6 +2005,8 @@ impl Editor {
                         } else {
                             Cursor::Cross
                         }
+                    } else if self.live {
+                        Cursor::Arrow
                     } else if sel.contains(x, y) && !self.select_only() {
                         Cursor::Move
                     } else {
@@ -1677,6 +2026,7 @@ impl Editor {
         match self.drag {
             Drag::None => {
                 self.hover_btn = self.hit_button(x, y);
+                self.hover_remove(Some((x, y)));
                 if self.sel.is_none() {
                     self.hover_win = self.window_at(x, y);
                 }
@@ -1721,8 +2071,10 @@ impl Editor {
                 if moved || nx.abs() > th || ny.abs() > th {
                     if !moved {
                         self.snapshot();
-                        // Pixelate pixels are remade where it lands.
-                        if let Some(Shape::Pixelate { patch, .. }) = self.shapes.get_mut(index) {
+                        // Pixelate pixels are remade where it lands. Live they
+                        // move along meanwhile: the recording mustn't get
+                        // plain pixelation, or the area uncovered.
+                        if let (false, Some(Shape::Pixelate { patch, .. })) = (self.live, self.shapes.get_mut(index)) {
                             *patch = None;
                         }
                     }
@@ -1741,6 +2093,15 @@ impl Editor {
             }
             Drag::Draw => self.update_shape(x, y, shift),
             Drag::Button(_) => self.hover_btn = self.hit_button(x, y),
+            Drag::Remove(_) => {}
+            Drag::MoveBar { sx, sy, orig } => {
+                if let Some(lay) = self.layout() {
+                    let (vw, vh) = (lay.vbar.w(), lay.vbar.h());
+                    let x = (orig.0 + x - sx).clamp(0, (self.w - vw).max(0));
+                    let y = (orig.1 + y - sy).clamp(0, (self.h - vh).max(0));
+                    self.bar_at = Some((x, y));
+                }
+            }
         }
         self.update_cursor();
         self.invalidate();
@@ -1752,9 +2113,11 @@ impl Editor {
         self.host.capture_mouse(true);
 
         if dbl
+            && !self.live
             && self.tool.is_none()
             && self.edit.is_none()
             && self.hit_button(x, y).is_none()
+            && !self.on_remove(x, y)
             && self.shape_at(x, y).is_none()
             && self.sel.is_some_and(|s| s.contains(x, y))
         {
@@ -1770,7 +2133,20 @@ impl Editor {
             self.invalidate();
             return None;
         }
+        if let Some((_, i)) = self.remove_button().filter(|_| self.on_remove(x, y)) {
+            self.drag = Drag::Remove(i);
+            self.update_cursor();
+            self.invalidate();
+            return None;
+        }
         if self.on_ui(x, y) {
+            if self.on_bar_background(x, y) {
+                if let Some(lay) = self.layout() {
+                    self.drag = Drag::MoveBar { sx: x, sy: y, orig: (lay.vbar.l, lay.vbar.t) };
+                    self.update_cursor();
+                    self.invalidate();
+                }
+            }
             return None;
         }
         if let Some(e) = &self.edit {
@@ -1795,12 +2171,15 @@ impl Editor {
                     self.start_shape(tool, x, y);
                     self.drag = Drag::Draw;
                 }
+            } else if self.live {
+                // The area is fixed, and without a tool it belongs to the
+                // windows underneath (clicks reach it only on drawings).
             } else if sel.contains(x, y) && !self.select_only() {
                 self.drag = Drag::Move { orig: sel, sx: x, sy: y };
             } else {
                 self.drag = Drag::Pending;
             }
-        } else {
+        } else if !self.live {
             self.drag = Drag::Pending;
         }
         self.update_cursor();
@@ -1843,6 +2222,11 @@ impl Editor {
                     action = self.activate(b);
                 }
             }
+            Drag::Remove(i) => {
+                if self.on_remove(x, y) {
+                    self.remove_shape(i);
+                }
+            }
             // A click on a placed text (no drag) edits it.
             Drag::MoveShape { index, moved: false, .. } => {
                 if matches!(self.shapes.get(index), Some(Shape::Text { .. })) {
@@ -1856,9 +2240,10 @@ impl Editor {
                     self.committed_ok = false;
                 }
             }
-            Drag::MoveEdit { .. } | Drag::Move { .. } | Drag::Resize { .. } | Drag::None => {}
+            Drag::MoveEdit { .. } | Drag::Move { .. } | Drag::Resize { .. } | Drag::MoveBar { .. } | Drag::None => {}
         }
         self.hover_btn = self.hit_button(x, y);
+        self.hover_remove(Some((x, y)));
         self.update_cursor();
         self.invalidate();
         action
@@ -1896,6 +2281,10 @@ impl Editor {
             }
             Btn::Redo => {
                 self.redo();
+                None
+            }
+            Btn::Clear => {
+                self.clear_drawings();
                 None
             }
             Btn::Record(_) => Some(Action::Record),
@@ -1949,6 +2338,8 @@ impl Editor {
             self.commit_edit();
         } else if self.tool.is_some() {
             self.tool = None;
+        } else if self.live {
+            return None; // the area stays; the recording bar stops it
         } else if self.sel.is_some() {
             self.set_sel(None);
             self.hover_win = self.window_at(self.mouse.0, self.mouse.1);
@@ -1996,6 +2387,7 @@ impl Editor {
                 self.host.kill_timer(TIMER_FLASH);
                 self.flash = None;
             }
+            TIMER_REMOVE => self.forget_remove(),
             _ => {}
         }
         self.invalidate();
@@ -2026,6 +2418,9 @@ impl Editor {
             }
             self.invalidate();
             return None;
+        }
+        if self.live {
+            return self.on_live_key(vk, mods);
         }
 
         let mut action = None;
@@ -2063,14 +2458,7 @@ impl Editor {
                     self.set_sel(Some(r));
                 }
             }
-            // Delete removes the drawing under the cursor.
-            key::DELETE | key::BACKSPACE if matches!(self.drag, Drag::None) => {
-                if let Some(i) = self.shape_under(self.mouse.0, self.mouse.1, false) {
-                    self.snapshot();
-                    self.shapes.remove(i);
-                    self.committed_ok = false;
-                }
-            }
+            key::DELETE | key::BACKSPACE if matches!(self.drag, Drag::None) => self.delete_under_cursor(),
             _ if !ctrl && vk == b'C' as u16 => action = Some(Action::CopyColor),
             _ if ctrl => {
                 let key = vk as u8;
@@ -2095,8 +2483,7 @@ impl Editor {
                 if key == b'G' {
                     action = Some(Action::Record);
                 } else if key == b'O' {
-                    let m = if self.prefs.outline == OutlineMode::Off { self.prefs.outline_on } else { OutlineMode::Off };
-                    self.set_outline(m);
+                    self.toggle_outline();
                 } else if let Some(t) = TOOLS.iter().find(|t| t.3 == key) {
                     action = self.activate(Btn::Tool(t.0));
                 }
@@ -2108,6 +2495,154 @@ impl Editor {
         action
     }
 
+    /// Keys while drawing on a recording: only the drawing ones. Esc steps
+    /// back like a right-click; nothing finishes or closes.
+    fn on_live_key(&mut self, vk: u16, Mods { ctrl, shift }: Mods) -> Option<Action> {
+        match vk {
+            key::ESCAPE => return self.on_right(),
+            key::DELETE | key::BACKSPACE if matches!(self.drag, Drag::None) => self.delete_under_cursor(),
+            _ if ctrl => match vk as u8 {
+                b'Z' if shift => self.redo(),
+                b'Z' => self.undo(),
+                b'Y' => self.redo(),
+                _ => {}
+            },
+            _ if vk == b'O' as u16 => self.toggle_outline(),
+            _ => {
+                if let Some(t) = TOOLS.iter().find(|t| t.3 as u16 == vk) {
+                    self.activate(Btn::Tool(t.0));
+                }
+            }
+        }
+        self.update_cursor();
+        self.invalidate();
+        None
+    }
+
+    /// Delete: removes the drawing under the cursor.
+    fn delete_under_cursor(&mut self) {
+        if let Some(i) = self.shape_under(self.mouse.0, self.mouse.1, false) {
+            self.remove_shape(i);
+        }
+    }
+
+    /// O: turns the outline off, or back on as it was.
+    fn toggle_outline(&mut self) {
+        let m = if self.prefs.outline == OutlineMode::Off { self.prefs.outline_on } else { OutlineMode::Off };
+        self.set_outline(m);
+    }
+
+    /// Removes every drawing (undo brings them back).
+    fn clear_drawings(&mut self) {
+        self.commit_edit();
+        if !self.shapes.is_empty() {
+            self.snapshot();
+            self.shapes.clear();
+            self.committed_ok = false;
+        }
+        self.comp_ok = false;
+    }
+
+}
+
+/// Drawing on a recording ([`Mode::Live`]): what the window shell uses.
+#[cfg_attr(not(windows), allow(dead_code))] // only the Windows shell draws on recordings so far
+impl Editor {
+    /// Live: whether the user is drawing (a tool is picked or a text is being
+    /// typed). Then the whole area takes the mouse and the window should
+    /// have the keyboard; otherwise clicks reach the windows underneath,
+    /// except on the toolbar and on drawings.
+    pub fn drawing(&self) -> bool {
+        self.live && (self.tool.is_some() || self.edit.is_some())
+    }
+
+    fn catching(&self) -> bool {
+        self.drawing()
+    }
+
+    /// Live: pixels of the screen under rectangle `at` (editor coordinates)
+    /// as BGRA; pixelate and the automatic outline work from them. The shell
+    /// grabs them as a press starts something: around the press, or all of
+    /// the area when [`Editor::pixelating`].
+    pub fn set_backdrop(&mut self, px: Vec<u8>, at: Rect) {
+        self.backdrop = px;
+        self.backdrop_at = at;
+    }
+
+    /// Live: whether a press or release now starts, moves or finishes a
+    /// pixelate, which needs the screen under all of the area.
+    pub fn pixelating(&self) -> bool {
+        let moving = match self.drag {
+            Drag::MoveShape { index, .. } => matches!(self.shapes.get(index), Some(Shape::Pixelate { .. })),
+            _ => false,
+        };
+        self.tool == Some(Tool::Pixelate) || matches!(self.current, Some(Shape::Pixelate { .. })) || moving
+    }
+
+    /// Live: the recording bar's place, which the toolbar keeps clear of.
+    pub fn set_avoid(&mut self, r: Option<Rect>) {
+        self.avoid = r;
+    }
+
+    /// Whether the drawings may have changed since the last render, i.e.
+    /// [`Editor::live_layer`] may give something new.
+    pub fn layer_changed(&self) -> bool {
+        !self.comp_ok || !self.committed_ok
+    }
+
+    /// Live: the drawings as the recording should show them now, relative
+    /// to the area: the finished ones, the one being drawn and the text being
+    /// typed. A pixelate goes in only once finished, never as its preview:
+    /// plain pixelation of text can be read back.
+    pub fn live_layer(&self) -> Vec<Shape> {
+        let Some(sel) = self.sel else { return Vec::new() };
+        let mut v: Vec<Shape> =
+            self.shapes.iter().filter(|s| !matches!(s, Shape::Pixelate { patch: None, .. })).cloned().collect();
+        if let Some(cur) = self.current.as_ref().filter(|s| !matches!(s, Shape::Pixelate { .. }) && !s.is_degenerate()) {
+            v.push(cur.clone());
+        }
+        if let Some(e) = self.edit.as_ref().filter(|e| !e.text.trim().is_empty()) {
+            let outline = self.edit_outline();
+            v.push(Shape::Text { pos: e.pos, text: e.text.clone(), color: e.color, size: e.size, outline });
+        }
+        for s in &mut v {
+            s.translate(-(sel.l as f32), -(sel.t as f32));
+        }
+        v
+    }
+
+    /// Where the × of the drawing under the cursor is (debug self-tests).
+    #[cfg(debug_assertions)]
+    pub fn remove_button_at(&self) -> Option<(i32, i32)> {
+        self.remove_button().map(|(r, _)| r.center())
+    }
+
+    /// The mouse left the window (live: it went over the screen underneath).
+    pub fn on_leave(&mut self) {
+        if matches!(self.drag, Drag::None) {
+            self.hover_btn = None;
+            self.hover_remove(None);
+            self.invalidate();
+        }
+    }
+
+    /// Live: another app took the keyboard. Stop drawing, so the area gives
+    /// the mouse back to the windows underneath.
+    pub fn release(&mut self) {
+        if matches!(self.drag, Drag::Draw) {
+            self.current = None;
+            self.drag = Drag::None;
+            self.comp_ok = false;
+            self.host.capture_mouse(false);
+        }
+        self.commit_edit();
+        self.tool = None;
+        self.palette_open = false;
+        self.invalidate();
+    }
+}
+
+impl Editor {
     /// A typed character for the text being edited (Enter as `'\r'`,
     /// Backspace as `'\u{8}'`).
     pub fn on_char(&mut self, ch: char) {
@@ -2261,11 +2796,30 @@ pub fn drawing_selftest(fonts: Arc<Fonts>) -> Result<String, String> {
     ov.undo();
     check(ov.shapes.len() == count && arrows(&ov) == 1, "undo didn't restore the deleted arrow")?;
 
+    // Hovering a drawing shows its ×, which removes it. After the pointer
+    // leaves, the × stays a moment, then hides.
+    let count = ov.shapes.len();
+    ov.on_move(410, 330, false); // the rectangle's border
+    let (cx, cy) = ov.remove_button().ok_or("hovering a drawing shows no ×")?.0.center();
+    ov.on_move(700, 120, false);
+    check(ov.remove_button().is_some(), "the × vanished as soon as the pointer left")?;
+    ov.on_timer(TIMER_REMOVE);
+    check(ov.remove_button().is_none(), "the × didn't hide")?;
+    ov.on_move(410, 330, false);
+    ov.on_move(cx, cy, false);
+    check(ov.remove_button().is_some(), "the × hid while the pointer went to it")?;
+    check(!matches!(ov.on_down(cx, cy, true), Some(Action::Copy)), "double-clicking the × copied")?;
+    ov.on_up(cx, cy);
+    let rects = |ov: &Editor| ov.shapes.iter().filter(|s| matches!(s, Shape::Rect { .. })).count();
+    check(ov.shapes.len() == count - 1 && rects(&ov) == 0, "clicking the × didn't remove the rectangle")?;
+    ov.undo();
+    check(ov.shapes.len() == count && rects(&ov) == 1, "undo didn't bring the rectangle back")?;
+
     // C copies the screen color under the cursor.
     ov.mouse = (700, 400);
     check(matches!(ov.on_key(b'C' as u16, Mods::default()), Some(Action::CopyColor)), "C didn't ask to copy the color")?;
     check(ov.color_under_cursor() == "#1E90FF", "wrong color under the cursor")?;
-    Ok("steps 1-2-3, drag while placing, move arrow/rect, delete + undo, color #1E90FF".into())
+    Ok("steps 1-2-3, drag while placing, move arrow/rect, delete + undo, × removes, color #1E90FF".into())
 }
 
 /// What finishing a capture does in each mode, and the Pin button (debug
@@ -2356,6 +2910,186 @@ pub fn pin_mode_selftest(fonts: Arc<Fonts>) -> Result<String, String> {
     Ok("Enter copies, Ctrl+Shift+C copies a data URL, Ctrl+P pins; Ctrl+PrtSc pins on selection; editing restores picture and drawings".into())
 }
 
+/// Drives live mode (drawing on a recording) through the real input
+/// handlers: the area is fixed and see-through, catches the mouse only while
+/// drawing, repaints only around what changes, and the layer handed to the
+/// recording follows the drawings (debug self-test).
+#[cfg(debug_assertions)]
+pub fn live_selftest(fonts: Arc<Fonts>) -> Result<String, String> {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    /// Records what the editor asks to repaint.
+    struct DamageHost(Rc<RefCell<Vec<Rect>>>);
+    impl Host for DamageHost {
+        fn invalidate(&mut self, r: Rect) {
+            self.0.borrow_mut().push(r);
+        }
+        fn set_cursor(&mut self, _: Cursor) {}
+        fn set_timer(&mut self, _: usize, _: u32) {}
+        fn kill_timer(&mut self, _: usize) {}
+        fn capture_mouse(&mut self, _: bool) {}
+        fn clipboard_text(&mut self) -> Option<String> {
+            None
+        }
+    }
+
+    let (w, h) = (800, 500);
+    let screen = Screen { w, h, pixels: Vec::new(), monitors: vec![Rect::new(0, 0, w, h)], windows: Vec::new(), mouse: (0, 0), origin: (0, 0) };
+    let damage = Rc::new(RefCell::new(Vec::new()));
+    let mut ov = Editor::new(Box::new(DamageHost(damage.clone())), screen, fonts, Mode::Live, 1.0);
+    let area = Rect::new(100, 100, 500, 400);
+    // A rectangle drawn before recording; it stays editable.
+    ov.preset(area, vec![Shape::Rect { a: (10.5, 10.5), b: (60.5, 40.5), color: PALETTE[0], width: 3.0, outline: None }]);
+    ov.set_backdrop(vec![255u8; (area.w() * area.h() * 4) as usize], area);
+    let check = |ok: bool, what: &str| if ok { Ok(()) } else { Err(what.to_string()) };
+    let alpha = |ov: &Editor, x: i32, y: i32| ov.back[((y * w + x) * 4 + 3) as usize];
+    let none = Mods::default();
+    let ctrl = Mods { ctrl: true, shift: false };
+    let all = ov.bounds();
+
+    // Only the drawing toolbar (with Clear): no copy, pin, save, record, close.
+    let lay = ov.layout().ok_or("no toolbar")?;
+    check(lay.buttons.iter().any(|b| b.0 == Btn::Clear), "no Clear button")?;
+    let capture_actions = lay.buttons.iter().any(|b| matches!(b.0, Btn::Copy | Btn::Pin | Btn::Save | Btn::Close | Btn::Record(_)));
+    check(!capture_actions, "the live toolbar has capture actions")?;
+
+    // See-through except on drawings and the toolbar.
+    ov.render(&[all]);
+    check(alpha(&ov, 300, 250) == 0 && alpha(&ov, 20, 20) == 0, "not see-through without a tool")?;
+    check(alpha(&ov, 110, 125) > 0, "the rectangle drawn before recording isn't shown")?;
+    check(alpha(&ov, lay.vbar.l + 2, lay.vbar.t + 20) > 200, "the toolbar isn't shown")?;
+    check(!ov.layer_changed(), "unchanged drawings reported as changed")?;
+
+    // Hovering the toolbar doesn't repaint the area.
+    damage.borrow_mut().clear();
+    let (bx, by) = lay.buttons[0].1.center();
+    ov.on_move(bx, by, false);
+    check(!damage.borrow().iter().any(|r| r.intersect(&area) == area), "hovering the toolbar repaints the whole area")?;
+
+    // Picking a tool makes the area (only) catch the mouse.
+    ov.on_key(b'A' as u16, none);
+    check(ov.drawing(), "picking a tool didn't start drawing")?;
+    ov.render(&[all]);
+    check(alpha(&ov, 300, 250) == 1, "the area doesn't catch the mouse while drawing")?;
+    check(alpha(&ov, 20, 20) == 0, "outside the area catches the mouse")?;
+
+    // The arrow goes into the recording while it's drawn, relative to the
+    // area, and only around it is repainted.
+    ov.on_down(200, 200, false);
+    damage.borrow_mut().clear();
+    ov.on_move(240, 220, false);
+    let repainted: i64 = damage.borrow().iter().map(|r| r.intersect(&area).area()).sum();
+    check(repainted < area.area() / 4, "drawing a small arrow repaints most of the area")?;
+    ov.on_move(300, 250, false);
+    check(ov.layer_changed(), "drawing didn't report a change")?;
+    let layer = ov.live_layer();
+    let drawn = matches!(layer.as_slice(), [Shape::Rect { .. }, Shape::Arrow { a, .. }] if *a == (100.5, 100.5));
+    check(drawn, "the arrow being drawn isn't in the recording, relative to the area")?;
+    ov.on_up(300, 250);
+    check(ov.live_layer().len() == 2, "the finished arrow isn't in the recording")?;
+
+    // Pixelate: previewed over the screen, kept out of the recording until
+    // finished, then in it with its frozen pixels.
+    ov.on_key(b'X' as u16, none);
+    ov.on_down(320, 300, false);
+    ov.on_move(420, 360, false);
+    check(ov.live_layer().len() == 2, "an unfinished pixelate went into the recording")?;
+    ov.render(&[all]);
+    check(alpha(&ov, 370, 330) == 255, "no pixelate preview over the screen")?;
+    ov.on_up(420, 360);
+    let layer = ov.live_layer();
+    let frozen = layer.iter().any(|s| matches!(s, Shape::Pixelate { patch: Some(p), .. } if (p.x, p.y) == (220, 200)));
+    check(frozen, "the finished pixelate isn't in the recording where it was drawn")?;
+
+    // Nothing finishes, closes, moves the area or changes the format; Esc and
+    // right-click step back to no tool, then do nothing.
+    let format = ov.prefs.format;
+    for (k, m) in [(key::ENTER, none), (b'C' as u16, ctrl), (b'S' as u16, ctrl), (b'P' as u16, ctrl), (b'A' as u16, ctrl)]
+        .into_iter()
+        .chain([(key::TAB, none), (b'G' as u16, none), (b'C' as u16, none), (key::LEFT, none)])
+    {
+        check(ov.on_key(k, m).is_none(), &format!("key {k:#x} did something"))?;
+    }
+    check(ov.sel == Some(area) && ov.prefs.format == format, "a key moved the area or switched the format")?;
+    check(ov.on_key(key::ESCAPE, none).is_none() && !ov.drawing(), "Esc didn't stop drawing")?;
+    check(ov.on_key(key::ESCAPE, none).is_none() && ov.on_right().is_none(), "Esc or right-click closed")?;
+    check(ov.sel == Some(area), "the area changed")?;
+
+    // Without a tool, a drawing can still be dragged.
+    ov.on_down(250, 225, false);
+    ov.on_move(250, 265, false);
+    ov.on_up(250, 265);
+    let moved = ov.live_layer().iter().any(|s| matches!(s, Shape::Arrow { a, .. } if *a == (100.5, 140.5)));
+    check(moved, "dragging the arrow didn't move it")?;
+
+    // Its × removes it from the recording. On the way to the ×, the pointer
+    // may cross the screen underneath (leaving the window): the × waits.
+    ov.on_move(250, 265, false);
+    let (cx, cy) = ov.remove_button().ok_or("pointing at a drawing shows no ×")?.0.center();
+    ov.on_leave();
+    check(ov.remove_button().is_some(), "the × vanished when the pointer left the drawing")?;
+    ov.on_move(cx, cy, false);
+    ov.on_down(cx, cy, false);
+    ov.on_up(cx, cy);
+    check(ov.live_layer().len() == 2, "the × didn't remove the arrow from the recording")?;
+    ov.undo();
+    check(ov.live_layer().len() == 3, "undo didn't bring the arrow back")?;
+
+    // Delete removes the drawing under the cursor, Clear all of them; undo
+    // brings them back.
+    ov.on_move(110, 125, false);
+    ov.on_key(key::DELETE, none);
+    check(ov.live_layer().len() == 2, "Delete didn't remove the rectangle")?;
+    ov.activate(Btn::Clear);
+    check(ov.live_layer().is_empty(), "Clear didn't remove everything")?;
+    ov.undo();
+    check(ov.live_layer().len() == 2, "undo didn't bring the drawings back")?;
+
+    // Text goes into the recording as it's typed (not the caret or box).
+    ov.on_key(b'T' as u16, none);
+    ov.on_down(150, 350, false);
+    ov.on_up(150, 350);
+    "Hi".chars().for_each(|c| ov.on_char(c));
+    let typed = matches!(ov.live_layer().last(), Some(Shape::Text { text, .. }) if text == "Hi");
+    check(typed && ov.drawing(), "the text being typed isn't in the recording")?;
+    ov.on_key(key::ESCAPE, none);
+    check(ov.live_layer().len() == 3, "the typed text wasn't kept")?;
+
+    // The toolbar drags by its background (it may sit inside a full-screen
+    // area), stays on screen, and its buttons work where it lands.
+    let bar = ov.layout().ok_or("no toolbar")?.vbar;
+    let (gx, gy) = (bar.l + 2, bar.t + 2);
+    check(ov.hit_button(gx, gy).is_none() && ov.on_bar_background(gx, gy), "the toolbar has no background to drag")?;
+    ov.on_down(gx, gy, false);
+    ov.on_move(gx - 150, gy + 10, false);
+    ov.on_move(gx - 300, gy + 20, false);
+    ov.on_up(gx - 300, gy + 20);
+    let moved = ov.layout().ok_or("no toolbar")?;
+    check(moved.vbar == bar.offset(-300, 20), "dragging the toolbar's background didn't move it")?;
+    check(ov.live_layer().len() == 3, "dragging the toolbar drew or changed something")?;
+    let pen = moved.buttons.iter().find(|b| b.0 == Btn::Tool(Tool::Pen)).ok_or("no pen button")?.1;
+    let (px, py) = pen.center();
+    ov.on_down(px, py, false);
+    ov.on_up(px, py);
+    check(ov.tool == Some(Tool::Pen), "a button of the moved toolbar doesn't work")?;
+    ov.on_down(moved.vbar.l + 2, moved.vbar.t + 2, false);
+    ov.on_move(0, 0, false);
+    ov.on_up(0, 0);
+    check(ov.layout().is_some_and(|l| l.vbar.l == 0 && l.vbar.t == 0), "the toolbar can be dragged off screen")?;
+
+    // Layered windows need premultiplied pixels: color never above alpha,
+    // with the palette, a tooltip and a flash showing.
+    ov.palette_open = true;
+    ov.hover_btn = Some(Btn::Clear);
+    ov.show_flash("Size 3".into());
+    ov.remove_for = Some(0);
+    ov.render(&[all]);
+    let bad = ov.back.chunks_exact(4).position(|p| p[0].max(p[1]).max(p[2]) > p[3]);
+    check(bad.is_none(), &format!("pixel {} isn't premultiplied", bad.unwrap_or(0)))?;
+    Ok("toolbar only, see-through until a tool is picked, arrow/pixelate/text into the recording as drawn, partial repaints, keys don't finish or close, move/×/delete/clear/undo, draggable toolbar, premultiplied".into())
+}
+
 /// Renders the overlay into a PNG without showing a window (debug self-test).
 #[cfg(debug_assertions)]
 pub fn render_preview(fonts: Arc<Fonts>, screen: Screen, out: &std::path::Path) -> Result<(), String> {
@@ -2390,6 +3124,7 @@ pub fn render_preview(fonts: Arc<Fonts>, screen: Screen, out: &std::path::Path) 
     ov.shapes = shapes;
     ov.tool = Some(Tool::Arrow);
     ov.palette_open = true;
+    ov.remove_for = Some(0); // pointing at the rectangle: its ×
     if let Some(lay) = ov.layout() {
         ov.hover_btn = lay.buttons.iter().find(|b| b.0 == Btn::Save).map(|b| b.0);
     }
@@ -2401,8 +3136,13 @@ pub fn render_preview(fonts: Arc<Fonts>, screen: Screen, out: &std::path::Path) 
 
 impl Drop for Editor {
     fn drop(&mut self) {
-        // Color, sizes and outline carry over to the next capture.
-        PREFS.with(|c| c.set(self.prefs));
+        // Color, sizes and outline carry over to the next capture. Live (open
+        // for a whole recording) the format may have been changed in the tray
+        // menu meanwhile; it can't change here.
+        PREFS.with(|c| {
+            let format = if self.live { c.get().format } else { self.prefs.format };
+            c.set(Prefs { format, ..self.prefs })
+        });
     }
 }
 

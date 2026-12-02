@@ -23,10 +23,9 @@ use winit::window::{Window, WindowAttributes, WindowId, WindowLevel};
 use super::capture::Grabber;
 use super::portal::Cast;
 use super::UserEvent;
-use crate::annotate;
 use crate::editor::RecordRequest;
 use crate::recbar::{self, BarBtn, BarState};
-use crate::recording::{self, Format, Msg, RecInfo};
+use crate::recording::{self, Drawings, Format, Msg, RecInfo};
 use crate::text::Fonts;
 use crate::ui::Canvas;
 use crate::util::Rect;
@@ -178,18 +177,21 @@ impl Recording {
             b.window.request_redraw();
         }
 
+        // Drawing while recording isn't possible here yet (see the README), so
+        // the drawings stay as they were made before recording.
+        let drawings = Drawings::new(req.shapes);
         let (tx, rx) = mpsc::channel();
         let mut stop_cast = None;
         match source {
             Source::X11 => {
                 let sh = shared.clone();
-                thread::spawn(move || x11_loop(r, fps, cursor, &sh, tx));
+                thread::spawn(move || x11_loop(r, fps, cursor, &sh, &drawings, tx));
             }
             Source::Cast { cast, screen } => {
                 stop_cast = Some(cast.stop);
                 let sh = shared.clone();
                 let local = r; // Wayland screens have their origin at (0, 0)
-                thread::spawn(move || cast_loop(cast.fd, cast.node, local, screen, fps, sh, tx));
+                thread::spawn(move || cast_loop(cast.fd, cast.node, local, screen, fps, sh, drawings, tx));
             }
         }
 
@@ -197,12 +199,7 @@ impl Recording {
         let enc_fonts = fonts.clone();
         thread::spawn(move || {
             let (w, h) = (r.w(), r.h());
-            let shapes = req.shapes;
-            let overlay = |px: &mut [u32]| {
-                if !shapes.is_empty() {
-                    annotate::render(bytemuck::cast_slice_mut(px), w, h, &shapes, 0.0, 0.0, &enc_fonts);
-                }
-            };
+            let overlay = recording::burn_in(w, h, &enc_fonts);
             let result = recording::encode(format, rx, w, h, fps, overlay, &out, &sh.cancel, &sh.processed);
             let _ = proxy.send_event(UserEvent::RecordingDone(RecordOutcome { id, result }));
         });
@@ -313,19 +310,19 @@ pub fn record_cast_for_test(cast: Cast, region: Rect, screen: (i32, i32), secs: 
     let (tx, rx) = mpsc::channel();
     let Cast { fd, node, stop, .. } = cast;
     let sh = shared.clone();
-    thread::spawn(move || cast_loop(fd, node, region, screen, 10, sh, tx));
+    thread::spawn(move || cast_loop(fd, node, region, screen, 10, sh, Drawings::default(), tx));
     let sh = shared.clone();
     thread::spawn(move || {
         thread::sleep(Duration::from_secs_f32(secs));
         sh.stop.store(true, Relaxed);
     });
     let format = out.extension().and_then(|e| Format::from_key(&e.to_string_lossy())).unwrap_or_default();
-    let result = recording::encode(format, rx, region.w(), region.h(), 10, |_| {}, out, &shared.cancel, &shared.processed);
+    let result = recording::encode(format, rx, region.w(), region.h(), 10, |_, _| {}, out, &shared.cancel, &shared.processed);
     let _ = stop.send(());
     result
 }
 
-fn x11_loop(r: Rect, fps: u32, cursor: bool, sh: &Shared, tx: mpsc::Sender<Msg>) {
+fn x11_loop(r: Rect, fps: u32, cursor: bool, sh: &Shared, drawings: &Drawings, tx: mpsc::Sender<Msg>) {
     let Some(mut grabber) = Grabber::new(r.w(), r.h()) else {
         let _ = tx.send(Msg::End(0));
         return;
@@ -337,7 +334,7 @@ fn x11_loop(r: Rect, fps: u32, cursor: bool, sh: &Shared, tx: mpsc::Sender<Msg>)
     let mut next = start;
     while !sh.stop.load(Relaxed) {
         let t = start.elapsed().as_millis() as u64;
-        if tx.send(Msg::Frame(grabber.grab(r.l, r.t, cursor), t)).is_err() {
+        if tx.send(Msg::Frame(grabber.grab(r.l, r.t, cursor), t, drawings.get())).is_err() {
             return;
         }
         sh.frames.fetch_add(1, Relaxed);
@@ -356,10 +353,20 @@ fn x11_loop(r: Rect, fps: u32, cursor: bool, sh: &Shared, tx: mpsc::Sender<Msg>)
 type Latest = Arc<Mutex<Option<Vec<u32>>>>;
 
 /// Receives the screen cast from PipeWire and turns it into frames at `fps`.
-fn cast_loop(fd: OwnedFd, node: u32, region: Rect, screen: (i32, i32), fps: u32, sh: Arc<Shared>, tx: mpsc::Sender<Msg>) {
+#[allow(clippy::too_many_arguments)]
+fn cast_loop(
+    fd: OwnedFd,
+    node: u32,
+    region: Rect,
+    screen: (i32, i32),
+    fps: u32,
+    sh: Arc<Shared>,
+    drawings: Drawings,
+    tx: mpsc::Sender<Msg>,
+) {
     let latest: Latest = Arc::new(Mutex::new(None));
     let tx_err = tx.clone();
-    if let Err(e) = run_stream(fd, node, region, screen, fps, sh, tx, latest) {
+    if let Err(e) = run_stream(fd, node, region, screen, fps, sh, drawings, tx, latest) {
         eprintln!("screen cast failed: {e}");
         let _ = tx_err.send(Msg::End(0));
     }
@@ -373,6 +380,7 @@ fn run_stream(
     screen: (i32, i32),
     fps: u32,
     sh: Arc<Shared>,
+    drawings: Drawings,
     tx: mpsc::Sender<Msg>,
     latest: Latest,
 ) -> Result<(), pw::Error> {
@@ -479,7 +487,7 @@ fn run_stream(
         while !sh.stop.load(Relaxed) {
             let px = latest.lock().unwrap().clone();
             if let Some(px) = px.filter(|p| p.len() == w as usize * h as usize) {
-                if tx.send(Msg::Frame(px, start.elapsed().as_millis() as u64)).is_err() {
+                if tx.send(Msg::Frame(px, start.elapsed().as_millis() as u64, drawings.get())).is_err() {
                     break;
                 }
                 sh.frames.fetch_add(1, Relaxed);

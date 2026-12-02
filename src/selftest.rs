@@ -82,9 +82,14 @@ pub fn run(dir: &Path, photos: Option<&Path>) -> i32 {
     check("text editing", editor::text_editing_selftest(fonts.clone()));
     check("drawing", editor::drawing_selftest(fonts.clone()));
     check("pin mode", editor::pin_mode_selftest(fonts.clone()));
+    check("live drawing", editor::live_selftest(fonts.clone()));
     check("pin view", crate::pin::selftest(&fonts, &dir.join("pin.png")));
     #[cfg(windows)]
     check("pin window", crate::win::pin::selftest(fonts.clone()));
+    #[cfg(windows)]
+    check("live drawing window", crate::win::live::selftest(fonts.clone()));
+    #[cfg(windows)]
+    check("drawing while recording", crate::win::record::selftest(fonts.clone(), dir));
     check("history", crate::history::selftest());
     check("data URL", crate::util::base64_selftest());
 
@@ -243,15 +248,15 @@ pub fn run(dir: &Path, photos: Option<&Path>) -> i32 {
         let ext = format.extension();
         check(&format!("synthetic {ext}"), {
             let (w, h) = (320, 200);
-            let (tx, rx) = mpsc::channel();
-            for (px, t) in synthetic_frames(w, h) {
-                tx.send(Msg::Frame(px, t)).unwrap();
-            }
-            tx.send(Msg::End(40 * 66)).unwrap();
-            let shapes = vec![
+            let shapes: recording::Layer = Arc::new(vec![
                 Shape::Arrow { a: (250.0, 40.0), b: (200.0, 90.0), color: Rgba(255, 59, 48, 255), width: 4.0, outline: Some(annotate::OUTLINE_WHITE) },
                 Shape::Text { pos: (10.0, 10.0), text: format!("{} test", format.label()), color: Rgba(255, 255, 255, 255), size: 20.0, outline: Some(annotate::OUTLINE_WHITE) },
-            ];
+            ]);
+            let (tx, rx) = mpsc::channel();
+            for (px, t) in synthetic_frames(w, h) {
+                tx.send(Msg::Frame(px, t, shapes.clone())).unwrap();
+            }
+            tx.send(Msg::End(40 * 66)).unwrap();
             let out = dir.join(format!("synthetic.{ext}"));
             let t = Instant::now();
             let processed = AtomicUsize::new(0);
@@ -261,7 +266,7 @@ pub fn run(dir: &Path, photos: Option<&Path>) -> i32 {
                 w,
                 h,
                 15,
-                |px| annotate::render(bytemuck::cast_slice_mut(px), w, h, &shapes, 0.0, 0.0, &fonts),
+                recording::burn_in(w, h, &fonts),
                 &out,
                 &AtomicBool::new(false),
                 &processed,
@@ -324,12 +329,12 @@ pub fn run(dir: &Path, photos: Option<&Path>) -> i32 {
             check(&format!("screen recording {ext}"), {
                 let (tx, rx) = mpsc::channel();
                 for (px, t) in frames {
-                    tx.send(Msg::Frame(px.clone(), *t)).unwrap();
+                    tx.send(Msg::Frame(px.clone(), *t, Default::default())).unwrap();
                 }
                 tx.send(Msg::End(*end)).unwrap();
                 let out = dir.join(format!("recording.{ext}"));
                 let t = Instant::now();
-                recording::encode(format, rx, region.w(), region.h(), 15, |_| {}, &out, &AtomicBool::new(false), &AtomicUsize::new(0))
+                recording::encode(format, rx, region.w(), region.h(), 15, |_, _| {}, &out, &AtomicBool::new(false), &AtomicUsize::new(0))
                     .and_then(|info| {
                         let frames = verify(format, &out, info.w, info.h)?;
                         Ok(format!(
@@ -345,6 +350,37 @@ pub fn run(dir: &Path, photos: Option<&Path>) -> i32 {
         }
     }
 
+    // Drawings change while recording (drawn live): each frame keeps the ones
+    // it was captured with, though the encoder only gets to it later.
+    for format in Format::ALL {
+        let ext = format.extension();
+        check(&format!("live drawings {ext}"), {
+            let (w, h) = (160, 120);
+            let drawings = recording::Drawings::default();
+            let (tx, rx) = mpsc::channel();
+            for i in 0..12u64 {
+                if i == 4 {
+                    let rect = Shape::Rect { a: (20.5, 20.5), b: (80.5, 60.5), color: Rgba(255, 59, 48, 255), width: 4.0, outline: None };
+                    drawings.set(vec![rect]);
+                } else if i == 8 {
+                    drawings.set(Vec::new());
+                }
+                tx.send(Msg::Frame(vec![0xFF20_4060; (w * h) as usize], i * 100, drawings.get())).unwrap();
+            }
+            tx.send(Msg::End(1200)).unwrap();
+            // Only now does the encoder run, long after the drawing was cleared.
+            let out = dir.join(format!("live_drawings.{ext}"));
+            let overlay = recording::burn_in(w, h, &fonts);
+            recording::encode(format, rx, w, h, 10, overlay, &out, &AtomicBool::new(false), &AtomicUsize::new(0)).and_then(|info| {
+                let frames = verify(format, &out, info.w, info.h)?;
+                if frames != 3 || info.frames != 3 {
+                    return Err(format!("expected 3 frames (without, with, without the drawing), stored {} and decoded {frames}", info.frames));
+                }
+                Ok("a drawing made and cleared mid-recording shows exactly while it was there".into())
+            })
+        });
+    }
+
     // H.264 needs even sizes and has limits: odd, tiny and huge areas must
     // each give a video (trimmed or scaled) or a clear error.
     check("mp4 sizes", {
@@ -354,11 +390,11 @@ pub fn run(dir: &Path, photos: Option<&Path>) -> i32 {
             let (tx, rx) = mpsc::channel();
             for i in 0..3u64 {
                 let px: Vec<u32> = (0..w * h).map(|p| 0xFF00_0000 | ((p as u32).wrapping_mul(2654435761) >> 8) ^ (i as u32 * 0x30_3030)).collect();
-                tx.send(Msg::Frame(px, i * 100)).unwrap();
+                tx.send(Msg::Frame(px, i * 100, Default::default())).unwrap();
             }
             tx.send(Msg::End(300)).unwrap();
             let out = dir.join(format!("size_{w}x{h}.mp4"));
-            match recording::encode(Format::Mp4, rx, w, h, 10, |_| {}, &out, &AtomicBool::new(false), &AtomicUsize::new(0)) {
+            match recording::encode(Format::Mp4, rx, w, h, 10, |_, _| {}, &out, &AtomicBool::new(false), &AtomicUsize::new(0)) {
                 Ok(info) => match verify(Format::Mp4, &out, info.w, info.h) {
                     Ok(3) => {
                         report.push(format!("{w}x{h}→{}x{}", info.w, info.h));
@@ -397,12 +433,12 @@ pub fn run(dir: &Path, photos: Option<&Path>) -> i32 {
                         0xFF00_0000 | ((x + i as u32 * 8) & 0xFF) << 16 | ((y + i as u32 * 4) & 0xFF) << 8 | ((x ^ y) & 0xFF)
                     })
                     .collect();
-                tx.send(Msg::Frame(px, i * 33)).unwrap();
+                tx.send(Msg::Frame(px, i * 33, Default::default())).unwrap();
             }
             tx.send(Msg::End(n * 33)).unwrap();
             let out = dir.join(format!("speed.{ext}"));
             let t = Instant::now();
-            recording::encode(format, rx, w, h, 30, |_| {}, &out, &AtomicBool::new(false), &AtomicUsize::new(0)).map(|info| {
+            recording::encode(format, rx, w, h, 30, |_, _| {}, &out, &AtomicBool::new(false), &AtomicUsize::new(0)).map(|info| {
                 let secs = t.elapsed().as_secs_f64();
                 let _ = fs::remove_file(&out);
                 format!("{w}x{h}: {} frames in {secs:.2}s ({:.0} fps), {} bytes", info.frames, info.frames as f64 / secs, info.bytes)
@@ -414,12 +450,12 @@ pub fn run(dir: &Path, photos: Option<&Path>) -> i32 {
         let ext = format.extension();
         check(&format!("cancel {ext}"), {
             let (tx, rx) = mpsc::channel();
-            tx.send(Msg::Frame(vec![0xFF00_0000; 100], 0)).unwrap();
-            tx.send(Msg::Frame(vec![0xFFFF_FFFF; 100], 50)).unwrap();
+            tx.send(Msg::Frame(vec![0xFF00_0000; 100], 0, Default::default())).unwrap();
+            tx.send(Msg::Frame(vec![0xFFFF_FFFF; 100], 50, Default::default())).unwrap();
             let out = dir.join(format!("cancelled.{ext}"));
             let cancel = AtomicBool::new(false);
             // Cancelled once the encoder is under way (the file is open).
-            let r = recording::encode(format, rx, 10, 10, 15, |_| cancel.store(true, Relaxed), &out, &cancel, &AtomicUsize::new(0));
+            let r = recording::encode(format, rx, 10, 10, 15, |_, _| cancel.store(true, Relaxed), &out, &cancel, &AtomicUsize::new(0));
             let part = out.with_extension(format!("{ext}.part"));
             match r {
                 Err(e) if e == recording::CANCELLED && !out.exists() && !part.exists() => Ok("cancelled cleanly".into()),

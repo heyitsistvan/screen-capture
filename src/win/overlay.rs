@@ -59,19 +59,7 @@ impl Host for WinHost {
     }
 
     fn set_cursor(&mut self, c: Cursor) {
-        let id = match c {
-            Cursor::Arrow => IDC_ARROW,
-            Cursor::Cross => IDC_CROSS,
-            Cursor::Hand => IDC_HAND,
-            Cursor::IBeam => IDC_IBEAM,
-            Cursor::Move => IDC_SIZEALL,
-            Cursor::SizeNS => IDC_SIZENS,
-            Cursor::SizeWE => IDC_SIZEWE,
-            Cursor::SizeNWSE => IDC_SIZENWSE,
-            Cursor::SizeNESW => IDC_SIZENESW,
-            Cursor::Wait => IDC_WAIT,
-        };
-        unsafe { SetCursor(LoadCursorW(null_mut(), id)) };
+        set_cursor(c);
     }
 
     fn set_timer(&mut self, id: usize, ms: u32) {
@@ -95,6 +83,23 @@ impl Host for WinHost {
     fn clipboard_text(&mut self) -> Option<String> {
         clipboard::get_text(self.hwnd)
     }
+}
+
+/// Shows one of the editor's cursors (also for the live drawing window).
+pub(super) fn set_cursor(c: Cursor) {
+    let id = match c {
+        Cursor::Arrow => IDC_ARROW,
+        Cursor::Cross => IDC_CROSS,
+        Cursor::Hand => IDC_HAND,
+        Cursor::IBeam => IDC_IBEAM,
+        Cursor::Move => IDC_SIZEALL,
+        Cursor::SizeNS => IDC_SIZENS,
+        Cursor::SizeWE => IDC_SIZEWE,
+        Cursor::SizeNWSE => IDC_SIZENWSE,
+        Cursor::SizeNESW => IDC_SIZENESW,
+        Cursor::Wait => IDC_WAIT,
+    };
+    unsafe { SetCursor(LoadCursorW(null_mut(), id)) };
 }
 
 /// Per-window state, owned through GWLP_USERDATA.
@@ -181,7 +186,7 @@ pub fn open(main: HWND, mode: Mode, fonts: Arc<Fonts>, edit: Option<EditPin>) ->
 }
 
 /// Takes the foreground even when triggered from a background hotkey.
-unsafe fn force_foreground(hwnd: HWND) {
+pub(super) unsafe fn force_foreground(hwnd: HWND) {
     let fg = GetForegroundWindow();
     let fg_thread = if fg.is_null() { 0 } else { GetWindowThreadProcessId(fg, null_mut()) };
     let me = GetCurrentThreadId();
@@ -197,11 +202,11 @@ unsafe fn force_foreground(hwnd: HWND) {
     }
 }
 
-fn lparam_xy(lp: LPARAM) -> (i32, i32) {
+pub(super) fn lparam_xy(lp: LPARAM) -> (i32, i32) {
     ((lp & 0xFFFF) as i16 as i32, ((lp >> 16) & 0xFFFF) as i16 as i32)
 }
 
-fn mods() -> Mods {
+pub(super) fn mods() -> Mods {
     unsafe { Mods { ctrl: GetKeyState(VK_CONTROL as i32) < 0, shift: GetKeyState(VK_SHIFT as i32) < 0 } }
 }
 
@@ -418,7 +423,7 @@ pub(super) unsafe fn save_dialog(owner: HWND) -> Option<PathBuf> {
     Some(path)
 }
 
-unsafe fn choose_color(owner: HWND, cur: Rgba) -> Option<Rgba> {
+pub(super) unsafe fn choose_color(owner: HWND, cur: Rgba) -> Option<Rgba> {
     let mut custom = CUSTOM_COLORS.with(|c| c.get());
     let mut cc: CHOOSECOLORW = std::mem::zeroed();
     cc.lStructSize = size_of::<CHOOSECOLORW>() as u32;
@@ -479,7 +484,7 @@ fn enum_windows() -> Vec<Rect> {
     v
 }
 
-fn enum_monitors() -> Vec<Rect> {
+pub(super) fn enum_monitors() -> Vec<Rect> {
     unsafe extern "system" fn cb(mon: HMONITOR, _: HDC, _: *mut RECT, lp: LPARAM) -> BOOL {
         let out = &mut *(lp as *mut Vec<Rect>);
         let mut mi: MONITORINFO = std::mem::zeroed();

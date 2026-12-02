@@ -105,11 +105,12 @@ impl<'a> Canvas<'a> {
                     p.copy_from_slice(&px);
                 }
             } else {
+                // Premultiplied "over", so it also works on transparent pixels.
                 for p in line.chunks_exact_mut(4) {
                     p[0] = ((src[0] + p[0] as u32 * ia) / 255) as u8;
                     p[1] = ((src[1] + p[1] as u32 * ia) / 255) as u8;
                     p[2] = ((src[2] + p[2] as u32 * ia) / 255) as u8;
-                    p[3] = 255;
+                    p[3] = (a + p[3] as u32 * ia / 255) as u8;
                 }
             }
         }
@@ -218,6 +219,13 @@ impl<'a> Canvas<'a> {
                 self.stroke_path(poly(&[(6.0, 12.0), (18.0, 12.0)], false), c, 2.2, tf);
             }
             Icon::Stop => self.fill_path(rrect_path(6.5, 6.5, 11.0, 11.0, 2.0), c, tf),
+            Icon::Trash => {
+                self.stroke_path(poly(&[(4.5, 7.0), (19.5, 7.0)], false), c, sw, tf);
+                self.stroke_path(poly(&[(9.5, 7.0), (9.5, 4.5), (14.5, 4.5), (14.5, 7.0)], false), c, sw, tf);
+                self.stroke_path(poly(&[(6.5, 7.0), (7.5, 19.5), (16.5, 19.5), (17.5, 7.0)], false), c, sw, tf);
+                self.stroke_path(poly(&[(10.3, 10.5), (10.3, 16.0)], false), c, 1.6, tf);
+                self.stroke_path(poly(&[(13.7, 10.5), (13.7, 16.0)], false), c, 1.6, tf);
+            }
         }
     }
 }
@@ -243,6 +251,7 @@ pub enum Icon {
     Close,
     Plus,
     Stop,
+    Trash,
 }
 
 fn poly(pts: &[(f32, f32)], close: bool) -> Option<Path> {

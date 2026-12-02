@@ -4,6 +4,7 @@
 pub mod capture;
 pub mod clipboard;
 mod dupl;
+pub mod live;
 pub mod mp4;
 pub mod ocr;
 pub mod overlay;
@@ -132,7 +133,7 @@ fn tip_idle(format: Format) -> String {
 /// `WM_APP_HOTKEY`'s `wparam` (also sent by `--capture`, `--record`, `--pin`).
 fn mode_to_wparam(mode: Mode) -> usize {
     match mode {
-        Mode::Capture => 0,
+        Mode::Capture | Mode::Live => 0,
         Mode::Record => 1,
         Mode::Pin | Mode::EditPin => 2,
     }
@@ -247,6 +248,7 @@ pub fn run() {
         overlay::register_class(hinst);
         pin::register_class(hinst);
         record::register_classes(hinst);
+        live::register_class(hinst);
 
         // A hidden top-level window (not message-only) so it receives the
         // TaskbarCreated broadcast and can own the tray menu.

@@ -75,7 +75,9 @@ On Windows, Alt/Win+PrtSc are left alone, so the Windows built-ins keep working.
   get one.
 - **Moving and deleting**: with no tool selected, **drag any drawing to move it** (lines and
   outlines are grabbed by their stroke, so clicking inside a rectangle still moves the selection).
-  **Delete** removes the drawing under the cursor. Ctrl+Z undoes moves and deletes too.
+  Pointing at a drawing shows a small **×** on its corner: click it to remove the drawing (it
+  stays a moment after you move away, so you can reach it). **Delete** removes the drawing under
+  the cursor too. Ctrl+Z undoes moves and deletes.
 - **Text**: click to place, type (Enter for a new line, Ctrl+V pastes), click elsewhere or
   press Esc to finish. **Click a text to edit it** again, or drag it (also while typing). This
   works with no tool selected or with the Text tool.
@@ -141,11 +143,23 @@ Recordings are saved as an animated **GIF** or an **MP4** video. Choose in the t
 Shift+PrtSc; the record button and the hint show the current format. The choice is remembered.
 Everything else works the same in both formats:
 
-- Annotations drawn before pressing **G** are burned into every frame, so you can, for example,
-  pixelate a private area or point an arrow at something during a recording.
+- **Draw while recording** (Windows 10 version 2004 or later): the drawing toolbar stays next to
+  the recorded area (inside it when there's no room; drag it by its background if it's in the
+  way), with the same tools, colors and outline as the editor. Pick a tool and draw on the area:
+  the drawing is in the recording from that moment on, and leaves it when you delete it, so you
+  can point something out and wipe it again: pointing at a drawing shows a **×** on its corner
+  that removes it. While a tool is picked, the area takes the mouse and the keyboard, so the
+  editor's keys work (tool letters, **Delete** for the drawing under the cursor, **Ctrl+Z /
+  Ctrl+Y**, **O**, the wheel for the size). **Esc** or **right-click** puts the tool away: clicks
+  go to your apps again and the keyboard goes back to the window you were in. With no tool,
+  drawings can still be dragged or removed with their ×. The trash button clears them all (Ctrl+Z
+  brings them back). Text shows up in the recording as you type it. A pixelate goes in once you
+  let go of it, made safe as usual from what's on screen then.
+- Annotations drawn in the editor before pressing **G** are in the recording from the start, and
+  can be moved or deleted while it runs.
 - A red frame marks the recorded area. The floating bar shows the time and has **Stop** and
-  **discard** buttons (drag it by its background if it's in the way). It's excluded from the
-  recording.
+  **discard** buttons (drag it by its background if it's in the way). It and the drawing toolbar
+  are excluded from the recording.
 - Recordings are saved to `Pictures\Screen Capture\` (`~/Pictures/Screen Capture/` on Linux) and
   put on the clipboard as a file, so they paste (still animated) into a file manager, Slack,
   Discord, Teams, e-mail and so on. Click the notification to show the file.
@@ -217,6 +231,8 @@ desktop portals (`xdg-desktop-portal` plus your desktop's backend):
 - Wayland doesn't tell apps where windows are, so **a click selects the whole screen** instead of
   a window. The overlay covers one monitor (the primary one), and the recording bar is placed by
   the compositor (drag it aside if needed); there's no red frame around the recorded area.
+- **Drawing while recording** isn't available on Linux yet (on X11 or Wayland): annotations drawn
+  in the editor before pressing **G** are recorded, but can't be changed during the recording.
 - **Pins** can be dragged, zoomed, copied and saved, but Wayland leaves the rest to the
   compositor: they don't stay above other windows, don't open exactly where the capture was,
   can't change opacity or be nudged with the arrow keys, and can't hide while you take a new
@@ -229,9 +245,11 @@ desktop portals (`xdg-desktop-portal` plus your desktop's backend):
 
 Debug builds include a non-interactive self-test that captures the screen, renders the overlay
 offscreen, checks text editing, drawing, pin mode, pin zoom and opacity (on Windows with a real,
-off-screen pin window), the history, outlines and pixelate (including an attack that tries to
-read pixelated passwords back), encodes GIFs and MP4s (synthetic and from the screen; odd, tiny
-and huge sizes; cancelling) and checks the files, and writes the results to a folder:
+off-screen pin window), drawing on a recording (on Windows also with a real drawing window and a
+short real recording, so the toolbar and the recording bar show for a moment), the history,
+outlines and pixelate (including an attack that tries to read pixelated passwords back), encodes
+GIFs and MP4s (synthetic and from the screen; odd, tiny and huge sizes; drawings changing
+mid-recording; cancelling) and checks the files, and writes the results to a folder:
 
 ```sh
 cargo run -- --selftest out [photo-tests-dir]
@@ -246,17 +264,17 @@ Linux debug builds also have `--dump-screen <file.png>` (save the X screen), `--
 
 | Module | Purpose |
 |---|---|
-| `editor.rs` | The overlay: selection, toolbars, magnifier, annotation editing; platform-neutral |
+| `editor.rs` | The overlay: selection, toolbars, magnifier, annotation editing, and drawing on a recording (live mode); platform-neutral |
 | `annotate.rs` | Shapes and their rasterization (tiny-skia), safe pixelate |
 | `ocr.rs` | Shared OCR preparation and word/line merging for pixelate |
-| `recording.rs` | Recording formats, frames and results; picks the encoder |
+| `recording.rs` | Recording formats, frames and the drawings stamped on each, results; picks the encoder |
 | `gif_enc.rs` | GIF encoder (frame diffing, quantization, parallel LZW) |
 | `mp4_enc.rs` | MP4: frame timing, H.264 size limits, YUV conversion, moving the index to the front; each platform supplies the H.264 writer |
 | `recbar.rs` | The recording bar, drawn the same on both platforms |
 | `pin.rs` | A pinned capture's zoom, opacity, labels and drawing; each platform's window feeds it input |
 | `history.rs` | The last 10 captures, compressed in memory, for the tray menu |
 | `text.rs`, `ui.rs`, `icon.rs` | Font rendering, UI drawing and icons, app icon |
-| `win/` | Windows: tray, PrtSc keyboard hook, overlay and pin windows, GDI and Desktop Duplication capture, clipboard, WinRT OCR, recording, Media Foundation MP4 writer |
+| `win/` | Windows: tray, PrtSc keyboard hook, overlay and pin windows, GDI and Desktop Duplication capture, clipboard, WinRT OCR, recording and its see-through drawing window, Media Foundation MP4 writer |
 | `linux/` | Linux: tray (StatusNotifierItem), X11 key grab and capture, portals, pin windows, PipeWire recording, OpenH264 MP4 writer, Tesseract OCR, dialogs |
 
 ## About

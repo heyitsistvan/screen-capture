@@ -17,6 +17,7 @@ use rayon::prelude::*;
 
 #[cfg(target_os = "linux")]
 use crate::linux::mp4::Writer;
+use crate::annotate::Shape;
 use crate::recording::{Format, Msg, RecInfo, CANCELLED};
 use crate::util;
 #[cfg(windows)]
@@ -49,7 +50,7 @@ pub fn encode(
     w: i32,
     h: i32,
     fps: u32,
-    mut overlay: impl FnMut(&mut [u32]),
+    mut overlay: impl FnMut(&mut [u32], &[Shape]),
     out: &Path,
     cancel: &AtomicBool,
     processed: &AtomicUsize,
@@ -217,7 +218,7 @@ fn encode_to<W: VideoWriter>(
     (w, h): (i32, i32),
     (ow, oh): (i32, i32),
     fps: u32,
-    overlay: &mut impl FnMut(&mut [u32]),
+    overlay: &mut impl FnMut(&mut [u32], &[Shape]),
     part: &Path,
     cancel: &AtomicBool,
     processed: &AtomicUsize,
@@ -248,11 +249,11 @@ fn encode_to<W: VideoWriter>(
             return Err(CANCELLED.into());
         }
         match msg {
-            Msg::Frame(mut px, t) => {
+            Msg::Frame(mut px, t, layer) => {
                 if px.len() != w as usize * h as usize {
                     continue;
                 }
-                overlay(&mut px);
+                overlay(&mut px, &layer);
                 let t0 = *start.get_or_insert(t);
                 let t = t.max(t0);
                 match pending.as_mut() {

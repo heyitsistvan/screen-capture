@@ -1,5 +1,6 @@
 //! A recording session (GIF or MP4): the capture thread, the encoder thread,
-//! the red frame around the recorded area and the floating control bar.
+//! the red frame around the recorded area, the floating control bar and the
+//! window for drawing on the area while it records.
 
 use std::ffi::c_void;
 use std::path::PathBuf;
@@ -9,7 +10,7 @@ use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use windows_sys::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, TRUE, WPARAM};
+use windows_sys::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, TRUE, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CreateRoundRectRgn, CreateSolidBrush, EndPaint, InvalidateRect, ScreenToClient, SetWindowRgn,
     HDC, PAINTSTRUCT, SRCCOPY,
@@ -18,19 +19,20 @@ use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowLongPtrW, LoadCursorW, PostMessageW, RegisterClassExW,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowLongPtrW, GetWindowRect, IsWindow, LoadCursorW,
+    PostMessageW, RegisterClassExW,
     SetLayeredWindowAttributes, SetTimer, SetWindowDisplayAffinity, SetWindowLongPtrW, ShowWindow, CREATESTRUCTW,
     GWLP_USERDATA, HTCAPTION, HTCLIENT, IDC_ARROW, LWA_ALPHA, MA_NOACTIVATE, SW_SHOWNOACTIVATE,
-    WDA_EXCLUDEFROMCAPTURE, WM_ERASEBKGND, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCCREATE,
+    WDA_EXCLUDEFROMCAPTURE, WM_CLOSE, WM_ERASEBKGND, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCCREATE,
     WM_NCDESTROY, WM_NCHITTEST, WM_PAINT, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
     WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
-use crate::annotate;
 use super::capture::{Dib, Grabber};
+use super::live;
 use crate::editor::RecordRequest;
 use crate::recbar::{self, BarBtn, BarState};
-use crate::recording::{self, Format, Msg, RecInfo};
+use crate::recording::{self, Drawings, Format, Msg, RecInfo};
 use crate::text::Fonts;
 use crate::ui::Canvas;
 use crate::util::{self, wide, Rect};
@@ -62,6 +64,8 @@ pub struct Recording {
     shared: Arc<Shared>,
     borders: Vec<HWND>,
     bar: HWND,
+    /// The window for drawing on the area (open while capturing).
+    live: HWND,
 }
 
 pub fn register_classes(hinst: HINSTANCE) {
@@ -111,21 +115,23 @@ impl Recording {
         let th = ((2.0 * scale).round() as i32).max(2);
         let borders = unsafe { create_borders(r, th) };
         let bar = unsafe { create_bar(main, r, th, scale, shared.clone(), fonts.clone()) };
+        // The drawings made before recording stay editable while it runs.
+        let drawings = Drawings::new(req.shapes.clone());
+        let bar_rect = unsafe {
+            let mut rc = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+            (!bar.is_null() && GetWindowRect(bar, &mut rc) != 0).then(|| Rect::from_win(&rc))
+        };
+        let live = live::open(main, r, req.shapes, drawings.clone(), fonts.clone(), bar, bar_rect);
 
         let (tx, rx) = mpsc::channel();
         let sh = shared.clone();
-        thread::spawn(move || capture_loop(r, fps, cursor, &sh, tx));
+        thread::spawn(move || capture_loop(r, fps, cursor, &sh, &drawings, tx));
 
         let sh = shared.clone();
         let main_addr = main as usize;
         thread::spawn(move || {
             let (w, h) = (r.w(), r.h());
-            let shapes = req.shapes;
-            let overlay = |px: &mut [u32]| {
-                if !shapes.is_empty() {
-                    annotate::render(bytemuck::cast_slice_mut(px), w, h, &shapes, 0.0, 0.0, &fonts);
-                }
-            };
+            let overlay = recording::burn_in(w, h, &fonts);
             let result = recording::encode(format, rx, w, h, fps, overlay, &out, &sh.cancel, &sh.processed);
             let outcome = Box::into_raw(Box::new(RecordOutcome { id, result }));
             unsafe {
@@ -135,7 +141,7 @@ impl Recording {
             }
         });
 
-        Recording { id, format, shared, borders, bar }
+        Recording { id, format, shared, borders, bar, live }
     }
 
     pub fn is_capturing(&self) -> bool {
@@ -149,6 +155,11 @@ impl Recording {
         }
         self.shared.elapsed_ms.store(self.shared.start.elapsed().as_millis() as u64, Relaxed);
         self.destroy_borders();
+        // Asynchronously: this may run while the app state is borrowed, and
+        // the window may have the keyboard to give back.
+        if !self.live.is_null() {
+            unsafe { PostMessageW(self.live, WM_CLOSE, 0, 0) };
+        }
         unsafe { InvalidateRect(self.bar, null(), 0) };
     }
 
@@ -167,6 +178,11 @@ impl Recording {
 
 impl Drop for Recording {
     fn drop(&mut self) {
+        // Closed by `stop` unless discarded right away.
+        if !self.live.is_null() && unsafe { IsWindow(self.live) } != 0 {
+            unsafe { DestroyWindow(self.live) };
+        }
+        self.live = null_mut();
         self.destroy_borders();
         if !self.bar.is_null() {
             unsafe { DestroyWindow(self.bar) };
@@ -175,7 +191,9 @@ impl Drop for Recording {
     }
 }
 
-fn capture_loop(r: Rect, fps: u32, cursor: bool, sh: &Shared, tx: mpsc::Sender<Msg>) {
+/// Grabs the area at `fps`, stamping each frame with the drawings on it at
+/// that moment.
+fn capture_loop(r: Rect, fps: u32, cursor: bool, sh: &Shared, drawings: &Drawings, tx: mpsc::Sender<Msg>) {
     let Some(mut grabber) = Grabber::new(r.w(), r.h()) else {
         let _ = tx.send(Msg::End(0));
         return;
@@ -188,7 +206,7 @@ fn capture_loop(r: Rect, fps: u32, cursor: bool, sh: &Shared, tx: mpsc::Sender<M
     while !sh.stop.load(Relaxed) {
         let t = start.elapsed().as_millis() as u64;
         let px = grabber.grab(r.l, r.t, cursor);
-        if tx.send(Msg::Frame(px, t)).is_err() {
+        if tx.send(Msg::Frame(px, t, drawings.get())).is_err() {
             return; // encoder gave up
         }
         sh.frames.fetch_add(1, Relaxed);
@@ -411,5 +429,119 @@ unsafe extern "system" fn bar_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             0
         }
         _ => DefWindowProcW(hwnd, msg, wp, lp),
+    }
+}
+
+/// Records a small area for real, draws an arrow on it halfway through, and
+/// stops: the drawing window opens and closes with the recording, and the
+/// arrow is in the last frame but not the first (debug self-test: the red
+/// frame and the bar show for a moment, and the keyboard is borrowed).
+#[cfg(debug_assertions)]
+pub fn selftest(fonts: Arc<Fonts>, dir: &std::path::Path) -> Result<String, String> {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        DispatchMessageW, PeekMessageW, SendMessageW, TranslateMessage, HWND_MESSAGE, MSG, PM_REMOVE, WM_KEYDOWN,
+        WM_LBUTTONDOWN,
+    };
+    use crate::annotate::Shape;
+
+    /// Handles window messages for `ms`; returns a finished recording if one
+    /// was reported to `main`.
+    unsafe fn pump(main: HWND, ms: u64) -> Option<RecordOutcome> {
+        let end = Instant::now() + Duration::from_millis(ms);
+        while Instant::now() < end {
+            let mut msg: MSG = std::mem::zeroed();
+            while PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) != 0 {
+                if msg.hwnd == main && msg.message == WM_APP_REC_DONE {
+                    return Some(*Box::from_raw(msg.lParam as *mut RecordOutcome));
+                }
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        None
+    }
+
+    let check = |ok: bool, what: &str| if ok { Ok(()) } else { Err(what.to_string()) };
+    unsafe {
+        let hinst = GetModuleHandleW(null());
+        register_classes(hinst);
+        live::register_class(hinst);
+        let mon = util::monitor_rect_at(0, 0);
+        let region = Rect::xywh(mon.l + 60, mon.t + mon.h() / 2, 320, 200);
+        let out = dir.join("live_recording.gif");
+        let req = RecordRequest { region, shapes: Vec::new(), format: Format::Gif };
+        // Stands in for the app's main window, which hears when it's done.
+        let cls = wide("STATIC");
+        let main = CreateWindowExW(0, cls.as_ptr(), null(), 0, 0, 0, 0, 0, HWND_MESSAGE, null_mut(), hinst, null());
+        let result = (|| -> Result<String, String> {
+            let mut rec = Recording::start(main, 1, req, 10, false, fonts, out.clone());
+            let live = rec.live;
+            check(!live.is_null() && IsWindow(live) != 0, "no drawing window with the recording")?;
+            pump(main, 600);
+            // Client coordinates of the drawing window: it covers the monitor.
+            let lp = |x: i32, y: i32| ((((region.t + y - mon.t) as u16 as u32) << 16) | (region.l + x - mon.l) as u16 as u32) as LPARAM;
+            SendMessageW(live, WM_KEYDOWN, b'A' as usize, 0);
+            SendMessageW(live, WM_LBUTTONDOWN, 1, lp(40, 40));
+            SendMessageW(live, WM_MOUSEMOVE, 1, lp(280, 160));
+            SendMessageW(live, WM_LBUTTONUP, 0, lp(280, 160));
+            SendMessageW(live, WM_KEYDOWN, VK_ESCAPE as usize, 0);
+            let color = live::drawings_of(live).and_then(|d| match d.get().as_slice() {
+                [Shape::Arrow { color, .. }] => Some(*color),
+                _ => None,
+            });
+            let Some(color) = color else {
+                drop(rec);
+                return Err("the arrow didn't reach the recording's drawings".into());
+            };
+            pump(main, 600);
+            rec.stop();
+            let mut outcome = pump(main, 200);
+            check(IsWindow(live) == 0, "stopping didn't close the drawing window")?;
+            let t = Instant::now();
+            while outcome.is_none() && t.elapsed() < Duration::from_secs(20) {
+                outcome = pump(main, 100);
+            }
+            drop(rec);
+            let info = outcome.ok_or("the recording never finished")?.result?;
+
+            // Composite the GIF's first and last frames (later ones store only
+            // what changed) and look at the middle of the arrow.
+            let mut opts = gif::DecodeOptions::new();
+            opts.set_color_output(gif::ColorOutput::RGBA);
+            let file = std::fs::File::open(&info.path).map_err(|e| e.to_string())?;
+            let mut dec = opts.read_info(file).map_err(|e| e.to_string())?;
+            let w = dec.width() as usize;
+            let mut canvas = vec![0u8; w * dec.height() as usize * 4];
+            let mut first = None;
+            while let Some(f) = dec.read_next_frame().map_err(|e| e.to_string())? {
+                for y in 0..f.height as usize {
+                    for x in 0..f.width as usize {
+                        let s = (y * f.width as usize + x) * 4;
+                        if f.buffer[s + 3] != 0 {
+                            let d = ((f.top as usize + y) * w + f.left as usize + x) * 4;
+                            canvas[d..d + 4].copy_from_slice(&f.buffer[s..s + 4]);
+                        }
+                    }
+                }
+                first.get_or_insert_with(|| canvas.clone());
+            }
+            let first = first.ok_or("the GIF has no frames")?;
+            let near = |img: &[u8]| {
+                let i = (100 * w + 160) * 4;
+                (img[i] as i32 - color.0 as i32).abs() + (img[i + 1] as i32 - color.1 as i32).abs() + (img[i + 2] as i32 - color.2 as i32).abs() < 60
+            };
+            check(!near(&first), "the arrow is in the first frame, before it was drawn")?;
+            check(near(&canvas), "the arrow isn't in the last frame")?;
+            let _ = std::fs::remove_file(&info.path);
+            Ok(format!(
+                "drawing window opens and closes with it; arrow drawn halfway is in the last frame, not the first ({} frames, {:.1} s)",
+                info.frames,
+                info.duration_ms as f64 / 1000.0
+            ))
+        })();
+        DestroyWindow(main);
+        result
     }
 }

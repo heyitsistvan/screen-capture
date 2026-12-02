@@ -19,6 +19,7 @@ use std::sync::mpsc::Receiver;
 use color_quant::NeuQuant;
 use rayon::prelude::*;
 
+use crate::annotate::Shape;
 use crate::recording::{Format, Msg, RecInfo, CANCELLED};
 
 struct Job {
@@ -35,13 +36,13 @@ struct Job {
 }
 
 /// Encodes frames from `rx` until `Msg::End` (or the sender hangs up).
-/// `overlay` is applied to every frame before encoding (annotations).
+/// `overlay` is applied to every frame before encoding, with its drawings.
 /// Called through [`crate::recording::encode`].
 pub fn encode(
     rx: Receiver<Msg>,
     w: i32,
     h: i32,
-    mut overlay: impl FnMut(&mut [u32]),
+    mut overlay: impl FnMut(&mut [u32], &[Shape]),
     out: &Path,
     cancel: &AtomicBool,
     processed: &AtomicUsize,
@@ -70,7 +71,7 @@ fn encode_to(
     rx: &Receiver<Msg>,
     w: i32,
     h: i32,
-    overlay: &mut impl FnMut(&mut [u32]),
+    overlay: &mut impl FnMut(&mut [u32], &[Shape]),
     part: &Path,
     cancel: &AtomicBool,
     processed: &AtomicUsize,
@@ -97,8 +98,8 @@ fn encode_to(
             return Err(CANCELLED.into());
         }
         match msg {
-            Msg::Frame(mut px, t) => {
-                overlay(&mut px);
+            Msg::Frame(mut px, t, layer) => {
+                overlay(&mut px, &layer);
                 let cs = (t + 5) / 10;
                 let job = match &prev {
                     None => Some(full_job(&px, w as u16, h as u16)),
