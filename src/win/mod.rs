@@ -19,12 +19,17 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::Relaxed};
 use std::sync::Arc;
 
 use windows_sys::Win32::Foundation::{
-    GetLastError, ERROR_ALREADY_EXISTS, FALSE, HWND, LPARAM, LRESULT, POINT, WPARAM,
+    CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, FALSE, HANDLE, HWND, LPARAM, LRESULT, POINT, WPARAM,
 };
 use windows_sys::Win32::Graphics::Dwm::DwmFlush;
 use windows_sys::Win32::Graphics::Gdi::{DeleteObject, HBITMAP};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::System::Threading::CreateMutexW;
+use windows_sys::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};
+use windows_sys::Win32::System::DataExchange::{AddClipboardFormatListener, GetClipboardOwner};
+use windows_sys::Win32::System::SystemInformation::GetTickCount;
+use windows_sys::Win32::System::Threading::{
+    CreateMutexW, GetCurrentProcessId, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
+};
 use windows_sys::Win32::UI::HiDpi::{
     GetDpiForSystem, GetSystemMetricsForDpi, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
@@ -34,15 +39,16 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 use windows_sys::Win32::UI::Shell::{ShellExecuteW, NINF_KEY, NIN_BALLOONUSERCLICK, NIN_SELECT};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CallNextHookEx, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    DispatchMessageW, FindWindowW, GetCursorPos, GetMenuItemCount, GetMessageW, InsertMenuItemW, IsWindow, KillTimer,
+    DispatchMessageW, FindWindowW, GetCursorPos, GetForegroundWindow, GetMenuItemCount, GetMessageW,
+    GetWindowThreadProcessId, InsertMenuItemW, IsWindow, KillTimer,
     PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SetForegroundWindow, SetMenuDefaultItem,
     SetTimer, SetWindowsHookExW, ShowWindow, TrackPopupMenu, TranslateMessage, UnhookWindowsHookEx, HC_ACTION, HICON,
     HMENU, KBDLLHOOKSTRUCT, LLKHF_ALTDOWN, MENUITEMINFOW, MIIM_BITMAP, MIIM_ID, MIIM_STRING, SW_HIDE,
     SW_SHOWNOACTIVATE,
     MB_ICONERROR, MB_ICONINFORMATION, MB_ICONWARNING, MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED,
     MSG, SM_CXSMICON, SW_SHOWNORMAL, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WH_KEYBOARD_LL, WM_APP,
-    WM_CONTEXTMENU, WM_DESTROY, WM_KEYDOWN, WM_KEYUP, WM_NULL, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WNDCLASSEXW,
-    WS_POPUP,
+    WM_CLIPBOARDUPDATE, WM_CONTEXTMENU, WM_DESTROY, WM_KEYDOWN, WM_KEYUP, WM_NULL, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    WM_TIMER, WNDCLASSEXW, WS_POPUP,
 };
 
 use crate::annotate::Shape;
@@ -149,6 +155,9 @@ fn mode_from_wparam(wp: usize) -> Mode {
 
 static MAIN_HWND: AtomicUsize = AtomicUsize::new(0);
 static PRTSC_DOWN: AtomicBool = AtomicBool::new(false);
+/// When the hook last saw PrtSc pressed (`GetTickCount`), with or without
+/// modifiers.
+static PRTSC_SEEN_AT: AtomicU32 = AtomicU32::new(0);
 static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 
 struct App {
@@ -297,6 +306,8 @@ pub fn run() {
         });
         tray::add(hwnd, WM_APP_TRAY, icon, &tip_idle(record_format()));
         spawn_hook_thread();
+        // For PrtSc over admin windows, see `admin_prtsc`.
+        AddClipboardFormatListener(hwnd);
 
         if let Some(r) = request {
             PostMessageW(hwnd, WM_APP_HOTKEY, r, 0);
@@ -364,6 +375,7 @@ unsafe extern "system" fn keyboard_hook(code: i32, wp: WPARAM, lp: LPARAM) -> LR
                     return 1;
                 }
             } else if msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN {
+                PRTSC_SEEN_AT.store(GetTickCount(), Relaxed);
                 let held = |vk: u16| GetAsyncKeyState(vk as i32) < 0;
                 // Alt/Win+PrtSc stay with Windows.
                 let modifiers = kb.flags & LLKHF_ALTDOWN != 0 || held(VK_MENU) || held(VK_LWIN) || held(VK_RWIN);
@@ -387,9 +399,104 @@ unsafe extern "system" fn keyboard_hook(code: i32, wp: WPARAM, lp: LPARAM) -> LR
     CallNextHookEx(null_mut(), code, wp, lp)
 }
 
+/// PrtSc over an admin (elevated) window: Windows keeps the key from the
+/// hook there, but still copies the whole screen to the clipboard, with no
+/// owner, as it does for PrtSc when nothing takes it. That copy is the cue.
+/// The modifiers can't be read there, so it always means a capture (or the
+/// end of a recording).
+fn admin_prtsc(main: HWND) -> bool {
+    let ownerless = unsafe { GetClipboardOwner() }.is_null();
+    // Alt/Win+PrtSc go on to Windows, which copies too.
+    let hook_saw_it = unsafe { GetTickCount() }.wrapping_sub(PRTSC_SEEN_AT.load(Relaxed)) < 1500;
+    let vs = capture::virtual_screen();
+    is_admin_prtsc(
+        ownerless,
+        clipboard::is_own_write(),
+        hook_saw_it,
+        foreground_is_admin(),
+        || clipboard::image_size(main),
+        (vs.w(), vs.h()),
+    )
+}
+
+/// `admin_prtsc`'s rule: a screenshot of exactly the whole screen, put there
+/// by no app (not us either), without a PrtSc the hook saw, while the
+/// foreground isn't known to be a normal window. `size` reads the clipboard,
+/// so it goes last.
+fn is_admin_prtsc(
+    ownerless: bool,
+    own_write: bool,
+    hook_saw_it: bool,
+    foreground_admin: Option<bool>,
+    size: impl FnOnce() -> Option<(i32, i32)>,
+    screen: (i32, i32),
+) -> bool {
+    ownerless && !own_write && !hook_saw_it && foreground_admin != Some(false) && size() == Some(screen)
+}
+
+/// Whether the foreground window's program runs as admin; `None` if that
+/// can't be told. Our own windows count as not admin.
+fn foreground_is_admin() -> Option<bool> {
+    unsafe {
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(GetForegroundWindow(), &mut pid);
+        if pid == 0 {
+            return None;
+        }
+        if pid == GetCurrentProcessId() {
+            return Some(false);
+        }
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+        if process.is_null() {
+            return None;
+        }
+        let mut token: HANDLE = null_mut();
+        let mut admin = None;
+        if OpenProcessToken(process, TOKEN_QUERY, &mut token) != 0 {
+            let mut e = TOKEN_ELEVATION { TokenIsElevated: 0 };
+            let mut len = 0u32;
+            let size = size_of::<TOKEN_ELEVATION>() as u32;
+            if GetTokenInformation(token, TokenElevation, &mut e as *mut _ as *mut _, size, &mut len) != 0 {
+                admin = Some(e.TokenIsElevated != 0);
+            }
+            CloseHandle(token);
+        }
+        CloseHandle(process);
+        admin
+    }
+}
+
+/// Debug self-test of `is_admin_prtsc` and `foreground_is_admin`.
+#[cfg(debug_assertions)]
+pub fn admin_prtsc_selftest() -> Result<String, String> {
+    let screen = (2560, 1600);
+    let full = || Some(screen);
+    let cases: [(&str, bool, bool); 9] = [
+        ("PrtSc over an admin window", is_admin_prtsc(true, false, false, Some(true), full, screen), true),
+        ("admin unknown", is_admin_prtsc(true, false, false, None, full, screen), true),
+        ("normal window", is_admin_prtsc(true, false, false, Some(false), full, screen), false),
+        ("an app's copy", is_admin_prtsc(false, false, false, Some(true), full, screen), false),
+        ("our copy", is_admin_prtsc(true, true, false, Some(true), full, screen), false),
+        ("Alt/Win+PrtSc the hook saw", is_admin_prtsc(true, false, true, Some(true), full, screen), false),
+        ("a window (Alt+PrtSc)", is_admin_prtsc(true, false, false, Some(true), || Some((800, 600)), screen), false),
+        ("one of two monitors", is_admin_prtsc(true, false, false, Some(true), || Some((2560, 1600)), (5120, 1600)), false),
+        ("no image", is_admin_prtsc(true, false, false, Some(true), || None, screen), false),
+    ];
+    let wrong: Vec<&str> = cases.iter().filter(|(_, got, want)| got != want).map(|(name, _, _)| *name).collect();
+    if !wrong.is_empty() {
+        return Err(format!("wrong for: {}", wrong.join(", ")));
+    }
+    Ok(format!("{} cases; the foreground runs as admin: {:?}", cases.len(), foreground_is_admin()))
+}
+
 unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         WM_APP_HOTKEY => on_hotkey(mode_from_wparam(wp)),
+        WM_CLIPBOARDUPDATE => {
+            if admin_prtsc(hwnd) {
+                on_hotkey(Mode::Capture);
+            }
+        }
         WM_APP_TRAY => on_tray(hwnd, lp),
         WM_TIMER if wp == TIMER_DELAYED_CAPTURE => {
             KillTimer(hwnd, TIMER_DELAYED_CAPTURE);

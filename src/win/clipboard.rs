@@ -2,18 +2,48 @@
 
 use std::path::Path;
 use std::ptr::copy_nonoverlapping;
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND, POINT};
 use windows_sys::Win32::Graphics::Gdi::{BITMAPINFOHEADER, BI_RGB};
 use windows_sys::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
+    CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber, IsClipboardFormatAvailable,
+    OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
 };
 use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE};
 use windows_sys::Win32::System::Ole::{CF_DIB, CF_HDROP, CF_UNICODETEXT};
 use windows_sys::Win32::UI::Shell::DROPFILES;
 
 use crate::util::wide;
+
+/// The clipboard's sequence number after our last write.
+static OWN_WRITE: AtomicU32 = AtomicU32::new(0);
+
+/// Whether what's on the clipboard is something we put there.
+pub fn is_own_write() -> bool {
+    unsafe { GetClipboardSequenceNumber() == OWN_WRITE.load(Relaxed) }
+}
+
+/// The size of the image on the clipboard, if there is one.
+pub fn image_size(hwnd: HWND) -> Option<(i32, i32)> {
+    unsafe {
+        if IsClipboardFormatAvailable(CF_DIB as u32) == 0 || !open(hwnd) {
+            return None;
+        }
+        let mut size = None;
+        let h = GetClipboardData(CF_DIB as u32);
+        if !h.is_null() {
+            let p = GlobalLock(h as HGLOBAL) as *const BITMAPINFOHEADER;
+            if !p.is_null() {
+                size = Some(((*p).biWidth, (*p).biHeight.abs()));
+                GlobalUnlock(h as HGLOBAL);
+            }
+        }
+        CloseClipboard();
+        size
+    }
+}
 
 /// Puts an opaque BGRA image on the clipboard as both CF_DIB and PNG.
 pub fn set_image(hwnd: HWND, w: i32, h: i32, bgra: &[u8]) -> bool {
@@ -151,6 +181,7 @@ fn set(hwnd: HWND, items: Vec<(u32, Vec<u8>)>) -> bool {
             }
         }
         CloseClipboard();
+        OWN_WRITE.store(GetClipboardSequenceNumber(), Relaxed);
     }
     ok
 }

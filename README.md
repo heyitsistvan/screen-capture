@@ -54,6 +54,12 @@ Optional extras:
 
 On Windows, Alt/Win+PrtSc are left alone, so the Windows built-ins keep working.
 
+Over an admin (elevated) window, Windows keeps PrtSc from other apps, so Screen Capture opens the
+editor from the screenshot Windows copies to the clipboard instead. There every PrtSc opens the
+editor (or stops a recording), since Ctrl and Shift can't be read; the editor takes the keyboard
+after your first click in it. This needs the Windows setting that makes PrtSc open the Snipping
+Tool to be off.
+
 ### In the overlay
 
 - **Drag** to select an area, or **click** to snap to the window under the cursor (the desktop
