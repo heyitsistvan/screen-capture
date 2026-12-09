@@ -186,6 +186,56 @@ enum OutlineMode {
 const OUTLINE_MODES: [OutlineMode; 5] =
     [OutlineMode::Off, OutlineMode::Auto, OutlineMode::White, OutlineMode::Black, OutlineMode::Custom];
 
+/// Which size the wheel and the palette's size row change: the current
+/// tool's (stroke width for lines and shapes).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SizeKind {
+    Stroke,
+    Marker,
+    Text,
+    Step,
+    Pixel,
+}
+
+/// How many sizes the palette offers.
+const SIZE_PRESETS: usize = 5;
+
+impl SizeKind {
+    /// Smallest, largest, and one wheel notch (96-DPI pixels).
+    fn range(self) -> (f32, f32, f32) {
+        match self {
+            SizeKind::Stroke => (1.0, 40.0, 1.0),
+            SizeKind::Marker => (4.0, 80.0, 2.0),
+            SizeKind::Text => (8.0, 120.0, 2.0),
+            SizeKind::Step => (16.0, 80.0, 2.0),
+            SizeKind::Pixel => (3.0, 60.0, 1.0),
+        }
+    }
+
+    /// The sizes in the palette, thin to thick (each kind's default among
+    /// them).
+    fn presets(self) -> [f32; SIZE_PRESETS] {
+        match self {
+            SizeKind::Stroke => [2.0, 3.0, 5.0, 8.0, 12.0],
+            SizeKind::Marker => [8.0, 16.0, 24.0, 32.0, 48.0],
+            SizeKind::Text => [14.0, 20.0, 28.0, 40.0, 60.0],
+            SizeKind::Step => [20.0, 28.0, 36.0, 48.0, 64.0],
+            SizeKind::Pixel => [5.0, 10.0, 15.0, 24.0, 36.0],
+        }
+    }
+
+    /// The size row's label.
+    fn label(self) -> &'static str {
+        match self {
+            SizeKind::Stroke => "Stroke width",
+            SizeKind::Marker => "Marker width",
+            SizeKind::Text => "Text size",
+            SizeKind::Step => "Step size",
+            SizeKind::Pixel => "Block size",
+        }
+    }
+}
+
 /// The outline setting as stored in settings.ini.
 pub fn outline_setting() -> String {
     let p = PREFS.with(|p| p.get());
@@ -263,6 +313,8 @@ enum Btn {
     Clear,
     Swatch(usize),
     Custom,
+    /// One of the palette's sizes for the current tool, thin to thick.
+    Size(usize),
     Outline(OutlineMode),
 }
 
@@ -270,7 +322,7 @@ impl Btn {
     fn tooltip(self) -> Option<&'static str> {
         Some(match self {
             Btn::Tool(t) => TOOLS.iter().find(|x| x.0 == t)?.2,
-            Btn::Color => "Color",
+            Btn::Color => "Color, size and outline",
             Btn::Undo => "Undo (Ctrl+Z)",
             Btn::Redo => "Redo (Ctrl+Y)",
             Btn::Record(Format::Gif) => "Record a GIF of this area (G)   ·   Tab switches to MP4",
@@ -286,7 +338,7 @@ impl Btn {
             Btn::Outline(OutlineMode::White) => "White outline",
             Btn::Outline(OutlineMode::Black) => "Black outline",
             Btn::Outline(OutlineMode::Custom) => "Custom outline color",
-            Btn::Swatch(_) => return None,
+            Btn::Swatch(_) | Btn::Size(_) => return None,
         })
     }
 
@@ -302,7 +354,7 @@ impl Btn {
             Btn::Close => Icon::Close,
             Btn::Clear => Icon::Trash,
             Btn::Custom => Icon::Plus,
-            Btn::Color | Btn::Swatch(_) | Btn::Outline(_) => return None,
+            Btn::Color | Btn::Swatch(_) | Btn::Size(_) | Btn::Outline(_) => return None,
         })
     }
 }
@@ -839,9 +891,10 @@ impl Editor {
             let cell = self.px(28.0);
             let pad = self.px(6.0);
             let (cols, rows) = (4, 3);
-            // Below the colors: an "Outline" label and a row of outline modes.
+            // Below the colors: a labelled row of sizes, then one of outline
+            // modes.
             let (label_h, mode_h) = (self.px(22.0), self.px(28.0));
-            let (pw, ph) = (2 * pad + cols * cell, 2 * pad + rows * cell + label_h + mode_h);
+            let (pw, ph) = (2 * pad + cols * cell, 2 * pad + rows * cell + 2 * (label_h + mode_h));
             let right = vbar.r + self.px(6.0);
             let left = vbar.l - self.px(6.0) - pw;
             let px = if right + pw <= mon.r { right } else { left };
@@ -852,8 +905,14 @@ impl Editor {
                 let r = Rect::xywh(pr.l + pad + (i % cols) * cell, pr.t + pad + (i / cols) * cell, cell, cell);
                 buttons.push((btn, r, Bar::P));
             }
+            let size_w = cols * cell / SIZE_PRESETS as i32;
+            let size_y = pr.t + pad + rows * cell + label_h;
+            for i in 0..SIZE_PRESETS {
+                let r = Rect::xywh(pr.l + pad + i as i32 * size_w, size_y, size_w, mode_h);
+                buttons.push((Btn::Size(i), r, Bar::P));
+            }
             let mode_w = cols * cell / OUTLINE_MODES.len() as i32;
-            let mode_y = pr.t + pad + rows * cell + label_h;
+            let mode_y = size_y + mode_h + label_h;
             for (i, m) in OUTLINE_MODES.iter().enumerate() {
                 let r = Rect::xywh(pr.l + pad + i as i32 * mode_w, mode_y, mode_w, mode_h);
                 buttons.push((Btn::Outline(*m), r, Bar::P));
@@ -1350,6 +1409,35 @@ impl Editor {
                     // The ring shows the outline that new drawings will get.
                     self.draw_outline_disc(cv, self.prefs.outline, cx, cy, self.pxf(9.5), false);
                     cv.fill_circle(cx, cy, self.pxf(6.5), self.prefs.color);
+                }
+                Btn::Size(i) => {
+                    let kind = self.size_kind();
+                    let value = self.size_value(kind);
+                    let dim = Rgba(160, 163, 170, 255);
+                    if i == 0 {
+                        // Above the row: what it sizes, and the exact value
+                        // (the wheel sets ones in between).
+                        let fpx = self.pxf(11.5);
+                        let (_, lh) = text::line_metrics(&self.fonts.ui, fpx);
+                        let ly = r.t as f32 - lh - self.pxf(3.0);
+                        cv.text(r.l as f32 + self.pxf(4.0), ly, kind.label(), fpx, dim, &self.fonts.ui);
+                        let v = format!("{value}");
+                        let right = (r.l + SIZE_PRESETS as i32 * r.w()) as f32 - self.pxf(4.0);
+                        cv.text(right - text::line_width(&self.fonts.ui, &v, fpx), ly, &v, fpx, dim, &self.fonts.ui);
+                    }
+                    let ring = r.w().min(r.h()) as f32 / 2.0 - self.pxf(1.0);
+                    if kind.presets()[i] == value {
+                        cv.stroke_circle(cx, cy, ring, self.pxf(2.0), WHITE);
+                    } else if hovered {
+                        cv.stroke_circle(cx, cy, ring, self.pxf(1.5), Rgba(255, 255, 255, 110));
+                    }
+                    // Dots growing thin to thick, in the color drawings get.
+                    let dot = self.pxf([1.5, 2.5, 3.5, 5.0, 7.0][i]);
+                    let c = self.prefs.color;
+                    cv.fill_circle(cx, cy, dot, c);
+                    if annotate::luma(c) < 60 {
+                        cv.stroke_circle(cx, cy, dot, 1.0, Rgba(255, 255, 255, 90));
+                    }
                 }
                 Btn::Outline(m) => {
                     if m == OutlineMode::Off {
@@ -2270,6 +2358,11 @@ impl Editor {
                 self.palette_open = false;
                 Some(Action::ChooseColor)
             }
+            Btn::Size(i) => {
+                let kind = self.size_kind();
+                self.set_size(kind.presets()[i.min(SIZE_PRESETS - 1)]);
+                None
+            }
             Btn::Outline(OutlineMode::Custom) => Some(Action::ChooseOutlineColor),
             Btn::Outline(m) => {
                 self.set_outline(m);
@@ -2356,24 +2449,52 @@ impl Editor {
         if dir == 0.0 {
             return;
         }
-        let text_mode = self.edit.is_some() || self.tool == Some(Tool::Text);
-        let (val, min, max, step) = if text_mode {
-            (&mut self.prefs.text, 8.0, 120.0, 2.0)
-        } else {
-            match self.tool {
-                Some(Tool::Marker) => (&mut self.prefs.marker, 4.0, 80.0, 2.0),
-                Some(Tool::Step) => (&mut self.prefs.step, 16.0, 80.0, 2.0),
-                Some(Tool::Pixelate) => (&mut self.prefs.pixel, 3.0, 60.0, 1.0),
-                _ => (&mut self.prefs.stroke, 1.0, 40.0, 1.0),
-            }
-        };
-        *val = (*val + step * dir).clamp(min, max);
-        let v = *val;
+        let kind = self.size_kind();
+        let (_, _, step) = kind.range();
+        self.set_size(self.size_value(kind) + step * dir);
+    }
+
+    /// Which size the wheel and the palette change now.
+    fn size_kind(&self) -> SizeKind {
+        if self.edit.is_some() || self.tool == Some(Tool::Text) {
+            return SizeKind::Text;
+        }
+        match self.tool {
+            Some(Tool::Marker) => SizeKind::Marker,
+            Some(Tool::Step) => SizeKind::Step,
+            Some(Tool::Pixelate) => SizeKind::Pixel,
+            _ => SizeKind::Stroke,
+        }
+    }
+
+    fn size_value(&self, kind: SizeKind) -> f32 {
+        match kind {
+            SizeKind::Stroke => self.prefs.stroke,
+            SizeKind::Marker => self.prefs.marker,
+            SizeKind::Text => self.prefs.text,
+            SizeKind::Step => self.prefs.step,
+            SizeKind::Pixel => self.prefs.pixel,
+        }
+    }
+
+    /// Sets the current tool's size (within its range) for what's drawn
+    /// next, and for the text being typed.
+    fn set_size(&mut self, v: f32) {
+        let kind = self.size_kind();
+        let (min, max, _) = kind.range();
+        let v = v.clamp(min, max);
+        *match kind {
+            SizeKind::Stroke => &mut self.prefs.stroke,
+            SizeKind::Marker => &mut self.prefs.marker,
+            SizeKind::Text => &mut self.prefs.text,
+            SizeKind::Step => &mut self.prefs.step,
+            SizeKind::Pixel => &mut self.prefs.pixel,
+        } = v;
         if let Some(e) = &mut self.edit {
             e.size = v * self.scale;
             self.comp_ok = false;
         }
-        self.show_flash(format!("Size {v}"));
+        self.show_flash(format!("{} {v}", kind.label()));
         self.invalidate();
     }
 
@@ -2815,11 +2936,42 @@ pub fn drawing_selftest(fonts: Arc<Fonts>) -> Result<String, String> {
     ov.undo();
     check(ov.shapes.len() == count && rects(&ov) == 1, "undo didn't bring the rectangle back")?;
 
+    // The palette's sizes follow the tool, like the wheel: stroke width
+    // without one, text size with the text tool (and the text being typed).
+    let click = |ov: &mut Editor, b: Btn| -> Result<(), String> {
+        let r = ov.layout().and_then(|l| l.buttons.iter().find(|x| x.0 == b).map(|x| x.1)).ok_or(format!("no {b:?} button"))?;
+        let (x, y) = r.center();
+        ov.on_down(x, y, false);
+        ov.on_up(x, y);
+        Ok(())
+    };
+    ov.tool = None;
+    click(&mut ov, Btn::Color)?;
+    click(&mut ov, Btn::Size(4))?;
+    check(ov.prefs.stroke == 12.0 && ov.palette_open, "the thickest size didn't set the stroke width to 12")?;
+    ov.on_wheel(-120);
+    check(ov.prefs.stroke == 11.0, "the wheel didn't step the stroke width down from 12")?;
+    click(&mut ov, Btn::Tool(Tool::Text))?;
+    click(&mut ov, Btn::Color)?;
+    click(&mut ov, Btn::Size(0))?;
+    check(ov.prefs.text == 14.0 && ov.prefs.stroke == 11.0, "with the text tool, a size didn't set the text size alone")?;
+    ov.palette_open = false;
+    ov.on_down(150, 420, false);
+    ov.on_up(150, 420);
+    "Hi".chars().for_each(|c| ov.on_char(c));
+    click(&mut ov, Btn::Color)?;
+    click(&mut ov, Btn::Size(2))?;
+    check(ov.edit.as_ref().is_some_and(|e| e.size == 28.0), "a size didn't resize the text being typed")?;
+    ov.commit_edit();
+    ov.palette_open = false;
+    ov.tool = None;
+    (ov.prefs.stroke, ov.prefs.text) = (3.0, 20.0); // sizes carry over to later editors
+
     // C copies the screen color under the cursor.
     ov.mouse = (700, 400);
     check(matches!(ov.on_key(b'C' as u16, Mods::default()), Some(Action::CopyColor)), "C didn't ask to copy the color")?;
     check(ov.color_under_cursor() == "#1E90FF", "wrong color under the cursor")?;
-    Ok("steps 1-2-3, drag while placing, move arrow/rect, delete + undo, × removes, color #1E90FF".into())
+    Ok("steps 1-2-3, drag while placing, move arrow/rect, delete + undo, × removes, palette sizes follow the tool, color #1E90FF".into())
 }
 
 /// What finishing a capture does in each mode, and the Pin button (debug

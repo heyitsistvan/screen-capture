@@ -65,8 +65,10 @@ On Windows, Alt/Win+PrtSc are left alone, so the Windows built-ins keep working.
   Marker `M`, Text `T`, Step numbers `N`, Pixelate `X`. Hold **Shift** for 45° lines and
   squares/circles. Step numbers count up with each click (1, 2, 3…); hold the button to drag one
   into place.
-  **Mouse wheel** changes the size of the current tool. Click the color dot for the palette
-  (or the `+` for any color).
+  Click the color dot for the palette: colors (the `+` for any color), sizes and the outline. The
+  **size** row has five sizes, thin to thick, for the current tool: stroke width for lines and
+  shapes, or the marker's width, the text size, the step numbers' size or pixelate's block size.
+  The **mouse wheel** changes it in finer steps, and the palette shows the exact value.
 - **Outline**: drawings get a halo so they're visible on any background. Pick it in the palette's
   Outline row: off, **auto** (the default), white, black, or a custom color. Auto picks black or
   white per drawing: it always contrasts with the drawing's color, and for mid-tone colors (red,
