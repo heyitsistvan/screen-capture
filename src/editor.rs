@@ -60,6 +60,8 @@ pub mod key {
     pub const TAB: u16 = 0x09;
     pub const ENTER: u16 = 0x0D;
     pub const ESCAPE: u16 = 0x1B;
+    pub const END: u16 = 0x23;
+    pub const HOME: u16 = 0x24;
     pub const LEFT: u16 = 0x25;
     pub const UP: u16 = 0x26;
     pub const RIGHT: u16 = 0x27;
@@ -402,10 +404,116 @@ enum Drag {
 struct TextEdit {
     pos: Pt,
     text: String,
+    /// Where typing goes: a byte offset into `text`, on a char boundary.
+    caret: usize,
     color: Rgba,
     size: f32,
     /// When re-editing a placed text: its index in `shapes` and how it was.
     original: Option<(usize, Shape)>,
+}
+
+impl TextEdit {
+    /// Byte offsets of the start and end of the caret's line.
+    fn line_bounds(&self) -> (usize, usize) {
+        let start = self.text[..self.caret].rfind('\n').map_or(0, |i| i + 1);
+        let end = self.text[self.caret..].find('\n').map_or(self.text.len(), |i| self.caret + i);
+        (start, end)
+    }
+
+    fn insert(&mut self, s: &str) {
+        self.text.insert_str(self.caret, s);
+        self.caret += s.len();
+    }
+
+    fn backspace(&mut self) {
+        if let Some(c) = self.text[..self.caret].chars().next_back() {
+            self.caret -= c.len_utf8();
+            self.text.remove(self.caret);
+        }
+    }
+
+    fn delete(&mut self) {
+        if self.caret < self.text.len() {
+            self.text.remove(self.caret);
+        }
+    }
+
+    /// One character left, or with `word` to the start of a word.
+    fn left(&mut self, word: bool) {
+        let before = |e: &Self| e.text[..e.caret].chars().next_back();
+        if !word {
+            if let Some(c) = before(self) {
+                self.caret -= c.len_utf8();
+            }
+            return;
+        }
+        while let Some(c) = before(self).filter(|c| c.is_whitespace()) {
+            self.caret -= c.len_utf8();
+        }
+        while let Some(c) = before(self).filter(|c| !c.is_whitespace()) {
+            self.caret -= c.len_utf8();
+        }
+    }
+
+    /// One character right, or with `word` to the start of the next word.
+    fn right(&mut self, word: bool) {
+        let after = |e: &Self| e.text[e.caret..].chars().next();
+        if !word {
+            if let Some(c) = after(self) {
+                self.caret += c.len_utf8();
+            }
+            return;
+        }
+        while let Some(c) = after(self).filter(|c| !c.is_whitespace()) {
+            self.caret += c.len_utf8();
+        }
+        while let Some(c) = after(self).filter(|c| c.is_whitespace()) {
+            self.caret += c.len_utf8();
+        }
+    }
+
+    /// To the line above or below, keeping the caret's x; past the first or
+    /// last line, to the start or end of the text.
+    fn vertical(&mut self, down: bool, font: &fontdue::Font) {
+        let (start, end) = self.line_bounds();
+        let x = text::line_width(font, &self.text[start..self.caret], self.size);
+        let (from, to) = if down {
+            if end == self.text.len() {
+                self.caret = end;
+                return;
+            }
+            let from = end + 1;
+            (from, self.text[from..].find('\n').map_or(self.text.len(), |i| from + i))
+        } else {
+            if start == 0 {
+                self.caret = 0;
+                return;
+            }
+            let to = start - 1;
+            (self.text[..to].rfind('\n').map_or(0, |i| i + 1), to)
+        };
+        self.caret = from + text::offset_at(font, &self.text[from..to], self.size, x);
+    }
+
+    /// To the start of the line, or with `all` of the text.
+    fn home(&mut self, all: bool) {
+        self.caret = if all { 0 } else { self.line_bounds().0 };
+    }
+
+    /// To the end of the line, or with `all` of the text.
+    fn end(&mut self, all: bool) {
+        self.caret = if all { self.text.len() } else { self.line_bounds().1 };
+    }
+
+    /// To the character boundary nearest `(dx, dy)`, relative to `pos`.
+    fn place(&mut self, dx: f32, dy: f32, font: &fontdue::Font) {
+        let (_, lh) = text::line_metrics(font, self.size);
+        let lines = self.text.split('\n').count();
+        let row = ((dy / lh).floor().max(0.0) as usize).min(lines - 1);
+        let start: usize = self.text.split('\n').take(row).map(|l| l.len() + 1).sum();
+        let line = self.text[start..].split('\n').next().unwrap_or("");
+        self.caret = start + text::offset_at(font, line, self.size, dx);
+    }
 }
 
 /// What a capture is for.
@@ -1249,10 +1357,11 @@ impl Editor {
             cv.dashed_rect(er, Rgba(255, 255, 255, 190));
             if self.caret_on {
                 let (_, lh) = text::line_metrics(&self.fonts.bold, e.size);
-                let last = e.text.rsplit('\n').next().unwrap_or("");
-                let lines = e.text.split('\n').count().max(1);
-                let x = e.pos.0 - ox + text::line_width(&self.fonts.bold, last, e.size) + 1.0;
-                let y = e.pos.1 - oy + lh * (lines - 1) as f32;
+                let before = &e.text[..e.caret];
+                let line = before.rsplit('\n').next().unwrap_or("");
+                let row = before.matches('\n').count();
+                let x = e.pos.0 - ox + text::line_width(&self.fonts.bold, line, e.size) + 1.0;
+                let y = e.pos.1 - oy + lh * row as f32;
                 let cw = (self.scale.round() as i32).max(2);
                 cv.fill_px(Rect::xywh(x as i32, y as i32, cw, lh as i32), e.color);
             }
@@ -1911,12 +2020,23 @@ impl Editor {
         self.drag = Drag::MoveShape { index, sx: x, sy: y, dx: 0, dy: 0, moved: true };
     }
 
+    /// A click in the text being typed (the box didn't move): puts the
+    /// caret there.
+    fn click_caret(&mut self, x: i32, y: i32, orig: Pt) {
+        let font = &self.fonts.bold;
+        let Some(e) = self.edit.as_mut().filter(|e| e.pos == orig) else { return };
+        e.place(x as f32 - e.pos.0, y as f32 - e.pos.1, font);
+        self.caret_on = true;
+        self.comp_ok = false;
+    }
+
     /// Reopens a placed text for editing.
     fn edit_text(&mut self, index: usize) {
         let Some(Shape::Text { pos, text, color, size, .. }) = self.shapes.get(index).cloned() else { return };
         self.snapshot();
         let original = self.shapes.remove(index);
-        self.edit = Some(TextEdit { pos, text, color, size, original: Some((index, original)) });
+        let caret = text.len();
+        self.edit = Some(TextEdit { pos, text, caret, color, size, original: Some((index, original)) });
         self.caret_on = true;
         self.committed_ok = false;
         self.comp_ok = false;
@@ -1929,6 +2049,7 @@ impl Editor {
         self.edit = Some(TextEdit {
             pos: (x as f32, y as f32 - lh / 2.0),
             text: String::new(),
+            caret: 0,
             color: self.prefs.color,
             size,
             original: None,
@@ -2328,7 +2449,8 @@ impl Editor {
                     self.committed_ok = false;
                 }
             }
-            Drag::MoveEdit { .. } | Drag::Move { .. } | Drag::Resize { .. } | Drag::MoveBar { .. } | Drag::None => {}
+            Drag::MoveEdit { orig, .. } => self.click_caret(x, y, orig),
+            Drag::Move { .. } | Drag::Resize { .. } | Drag::MoveBar { .. } | Drag::None => {}
         }
         self.hover_btn = self.hit_button(x, y);
         self.hover_remove(Some((x, y)));
@@ -2522,10 +2644,12 @@ impl Editor {
             match vk {
                 key::ESCAPE => self.commit_edit(),
                 key::ENTER if ctrl => self.commit_edit(),
+                _ if self.caret_key(vk, ctrl) => {}
                 _ if ctrl && vk == b'V' as u16 => {
                     if let Some(t) = self.host.clipboard_text() {
                         if let Some(e) = &mut self.edit {
-                            e.text.push_str(&t.replace("\r\n", "\n").replace('\r', "\n"));
+                            e.insert(&t.replace("\r\n", "\n").replace('\r', "\n"));
+                            self.caret_on = true;
                             self.comp_ok = false;
                         }
                     }
@@ -2614,6 +2738,27 @@ impl Editor {
         self.update_cursor();
         self.invalidate();
         action
+    }
+
+    /// Moves the caret of the text being typed for the arrows and Home/End
+    /// (with Ctrl: by words, to the start or end of the text), and deletes
+    /// for Delete. Backspace arrives as a character.
+    fn caret_key(&mut self, vk: u16, ctrl: bool) -> bool {
+        let font = &self.fonts.bold;
+        let Some(e) = &mut self.edit else { return false };
+        match vk {
+            key::LEFT => e.left(ctrl),
+            key::RIGHT => e.right(ctrl),
+            key::UP => e.vertical(false, font),
+            key::DOWN => e.vertical(true, font),
+            key::HOME => e.home(ctrl),
+            key::END => e.end(ctrl),
+            key::DELETE => e.delete(),
+            _ => return false,
+        }
+        self.caret_on = true;
+        self.comp_ok = false;
+        true
     }
 
     /// Keys while drawing on a recording: only the drawing ones. Esc steps
@@ -2769,11 +2914,9 @@ impl Editor {
     pub fn on_char(&mut self, ch: char) {
         let Some(e) = &mut self.edit else { return };
         match ch {
-            '\r' | '\n' => e.text.push('\n'),
-            '\u{8}' => {
-                e.text.pop();
-            }
-            ch if !ch.is_control() => e.text.push(ch),
+            '\r' | '\n' => e.insert("\n"),
+            '\u{8}' => e.backspace(),
+            ch if !ch.is_control() => e.insert(ch.encode_utf8(&mut [0; 4])),
             _ => return,
         }
         self.caret_on = true;
@@ -2841,7 +2984,72 @@ pub fn text_editing_selftest(fonts: Arc<Fonts>) -> Result<String, String> {
     ov.on_char('X');
     ov.undo();
     check(ov.edit.is_none() && text(&ov)? == (p1, "Hello".into()), "abandoned re-edit lost the text")?;
-    Ok("type, drag, undo/redo, click to edit, drag while editing, abandon edit".into())
+
+    // The caret: typing, Backspace and Delete work where it is; the arrows,
+    // Home/End and clicks move it (also over accented letters, and without
+    // moving the selection).
+    let none = Mods::default();
+    let ctrl = Mods { ctrl: true, shift: false };
+    let typed = |ov: &Editor| ov.edit.as_ref().map(|e| (e.text.clone(), e.caret)).unwrap_or_default();
+    let sel = ov.sel;
+    ov.tool = Some(Tool::Text);
+    ov.on_down(200, 320, false);
+    ov.on_up(200, 320);
+    "Hello".chars().for_each(|c| ov.on_char(c));
+    ov.on_key(key::LEFT, none);
+    ov.on_key(key::LEFT, none);
+    ov.on_char('X');
+    check(typed(&ov) == ("HelXlo".into(), 4), "typing after Left didn't insert at the caret")?;
+    check(ov.sel == sel, "the arrows moved the selection while typing")?;
+    ov.on_char('\u{8}');
+    ov.on_key(key::DELETE, none);
+    check(typed(&ov) == ("Helo".into(), 3), "Backspace or Delete at the caret failed")?;
+    ov.on_key(key::HOME, none);
+    check(typed(&ov).1 == 0, "Home didn't go to the line start")?;
+    ov.on_key(key::END, none);
+    " world".chars().for_each(|c| ov.on_char(c));
+    ov.on_key(key::LEFT, ctrl);
+    check(typed(&ov).1 == 5, "Ctrl+Left didn't go to the word start")?;
+    ov.on_key(key::LEFT, ctrl);
+    ov.on_key(key::RIGHT, ctrl);
+    check(typed(&ov).1 == 5, "Ctrl+Right didn't go to the next word")?;
+    ov.on_key(key::END, ctrl);
+    "\nárvíz".chars().for_each(|c| ov.on_char(c));
+    let (fonts, size) = (ov.fonts.clone(), ov.edit.as_ref().map_or(0.0, |e| e.size));
+    let font = &fonts.bold;
+    ov.on_key(key::UP, none);
+    let up = text::offset_at(font, "Helo world", size, text::line_width(font, "árvíz", size));
+    check(typed(&ov).1 == up, "Up didn't keep the caret's x")?;
+    ov.on_key(key::END, none);
+    ov.on_key(key::DOWN, none);
+    check(typed(&ov).1 == "Helo world\nárvíz".len(), "Down from a longer line didn't go to the end")?;
+    ov.on_key(key::HOME, none);
+    ov.on_key(key::UP, none);
+    ov.on_key(key::DOWN, none);
+    ov.on_key(key::RIGHT, none);
+    ov.on_key(key::RIGHT, none);
+    ov.on_char('Z');
+    check(typed(&ov) == ("Helo world\nárZvíz".into(), 15), "moving over accented letters failed")?;
+    ov.on_char('\u{8}');
+    ov.on_key(key::LEFT, none);
+    ov.on_key(key::DELETE, none);
+    ov.on_key(key::LEFT, none);
+    ov.on_char('\u{8}');
+    check(typed(&ov) == ("Helo worldávíz".into(), 10), "deleting around accented letters failed")?;
+    ov.on_key(key::UP, none);
+    check(typed(&ov).1 == 0, "Up on the first line didn't go to the start")?;
+    ov.on_key(key::DOWN, none);
+    check(typed(&ov).1 == "Helo worldávíz".len(), "Down on the last line didn't go to the end")?;
+    ov.comp_ok = false;
+    ov.ensure_comp(); // draws the caret mid-text
+    let pos = ov.edit.as_ref().map_or((0.0, 0.0), |e| e.pos);
+    let (cx, cy) = (pos.0 as i32 + 1, (pos.1 + size / 2.0) as i32);
+    ov.on_down(cx, cy, false);
+    ov.on_up(cx, cy);
+    check(typed(&ov).1 == 0, "clicking in the text didn't move the caret there")?;
+    ov.on_key(key::ESCAPE, none);
+    check(ov.shapes.last().is_some_and(|s| matches!(s, Shape::Text { text, .. } if text == "Helo worldávíz")), "the edited text wasn't placed")?;
+    Ok("type, drag, undo/redo, click to edit, drag while editing, abandon edit, caret keys and clicks".into())
 }
 
 /// Drives the real input handlers for step numbers, moving drawings,

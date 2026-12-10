@@ -90,6 +90,25 @@ pub fn line_width(font: &Font, line: &str, px: f32) -> f32 {
     x
 }
 
+/// The byte offset in `line` of the character boundary nearest `x` pixels
+/// from its start, measured like [`line_width`].
+pub fn offset_at(font: &Font, line: &str, px: f32, x: f32) -> usize {
+    let mut pen = 0.0;
+    let mut prev = None;
+    for (i, ch) in line.char_indices() {
+        if let Some(p) = prev {
+            pen += font.horizontal_kern(p, ch, px).unwrap_or(0.0);
+        }
+        let advance = font.metrics(ch, px).advance_width;
+        if x < pen + advance / 2.0 {
+            return i;
+        }
+        pen += advance;
+        prev = Some(ch);
+    }
+    line.len()
+}
+
 /// Size of a (possibly multi-line) string: `(width, height)`.
 pub fn measure(font: &Font, s: &str, px: f32) -> (f32, f32) {
     let (_, lh) = line_metrics(font, px);

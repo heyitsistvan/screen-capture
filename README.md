@@ -87,8 +87,9 @@ Tool to be off.
   stays a moment after you move away, so you can reach it). **Delete** removes the drawing under
   the cursor too. Ctrl+Z undoes moves and deletes.
 - **Text**: click to place, type (Enter for a new line, Ctrl+V pastes), click elsewhere or
-  press Esc to finish. **Click a text to edit it** again, or drag it (also while typing). This
-  works with no tool selected or with the Text tool.
+  press Esc to finish. The arrow keys, Home and End move the cursor in the text (Ctrl+Left/Right
+  by words), and a click in the text puts it there. **Click a text to edit it** again, or drag it
+  (also while typing). This works with no tool selected or with the Text tool.
 - **Pixelate** works on anything and is safe for passwords and keys. Plain pixelated text can be
   read back by rendering guesses in the same font and comparing (tools like Depix do this). So
   before pixelating, OCR finds the words (the engine built into Windows; Tesseract on Linux),
